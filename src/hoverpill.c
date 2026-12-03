@@ -1,6 +1,7 @@
 /* hoverpill - a tiny floating pill for X11: current song + clipboard history.
  *
- * Nearly everything is event driven. The timers are short animations, a
+ * Nearly everything is event driven. The timers are short animations, a slow
+ * check of where the mouse is so the blob can look at it, a
  * once-a-second position refresh while the panel is open, and a cheap look at
  * CPU and memory every 15 seconds. */
 #include <X11/Xatom.h>
@@ -55,6 +56,12 @@
 #define MAX_ROWS (MAX_HIST + MAX_PINS)
 #define SLIDER_X 136
 #define SLIDER_W 144
+
+#define MARGIN 14              /* room around the pill to wobble into */
+#define FACE_W 30
+#define CONFETTI 44
+#define THROW_SPEED 700        /* px/s; slower than this is just putting it down */
+#define NAP 60                 /* s of quiet before the blob dozes off */
 
 #define BTN_W 72
 #define BTN_H 26
@@ -122,7 +129,7 @@ typedef struct {
     enum { ALERT_CMD, ALERT_FILE, ALERT_HOG } kind;
     char *title, *detail, *path;
     const char *btn[2];
-    gboolean bad, confirm;
+    gboolean bad, confirm, party;
     int ms;
     int pid;                   /* for hogs; start guards against pid reuse */
     guint64 start;
@@ -164,12 +171,31 @@ static gboolean off_sure;      /* asked before emptying the shelf */
 
 static gboolean scanning;      /* picking a piece of screen to read */
 
+/* The blob. Moods that pass go in `mood`; the rest follow from what's going on. */
+typedef enum { M_AWAKE, M_HAPPY, M_SLEEP, M_SWEAT, M_FAINT, M_OPEN, M_CHOMP, M_ANNOYED } Mood;
+static gboolean fun = TRUE, asleep, blinking, sweating;
+static Mood mood;
+static int test_mood = -1, nap = NAP;
+static guint mood_id, gaze_id, bob_id, home_id;
+static int bobs, pokes;
+static double gaze_x, gaze_y;
+static gint64 mood_at, active_at, moved_at, blink_at, poked_at, huff_until;
+
+static double wob, wob_v;      /* jelly: + is wide and flat, - is tall and thin */
+static gboolean flying, homing, huff, caught;
+static double fly_x, fly_y, fly_vx, fly_vy;
+static int home_cx, bounces;
+static gint64 stepped_at;
+static struct { double x, y, vx, vy, life; int hue; } bits[CONFETTI];
+static struct { int x, y; Time t; } trail[8]; /* recent drag points, to tell a throw */
+static guint trail_n;
+
 static char **child_env;       /* our environment before we trimmed it */
 
 enum { HIT_NONE, HIT_CARD, HIT_PREV, HIT_PLAY, HIT_NEXT, HIT_PAUSE, HIT_CLEAR,
        HIT_ROW, HIT_PIN, HIT_NOTE, HIT_NOTES, HIT_ALERT, HIT_BTN,
        HIT_TAB, HIT_APP, HIT_SLIDER, HIT_PORT, HIT_STOP, HIT_SHELF, HIT_UNSHELF,
-       HIT_SCAN, HIT_OFF };
+       HIT_SCAN, HIT_OFF, HIT_FACE };
 typedef struct { int kind, row; } Hit;
 
 static void retarget(void);
@@ -177,6 +203,12 @@ static void redraw(void);
 static void alert_next(void);
 static void hover(gboolean in);
 static void note_append(const char *s);
+static void mood_set(Mood m, int ms);
+static void confetti(void);
+static void draw_face(cairo_t *cr, double cx, double cy, double s);
+static void wake(void);
+static void pointer_check(void);
+static gboolean do_collapse(gpointer u);
 
 /* ---------- small helpers ---------- */
 static void cancel(guint *id) {
@@ -311,16 +343,16 @@ static void place(gboolean settle) {
     pill_cx = CLAMP(pill_cx, mx + 40, mx + mw - 40);
     pill_y = CLAMP(pill_y, my, my + mh - PILL_H);
     if (settle) anchor_bottom = pill_y + WIN_H > my + mh && pill_y > my + mh / 2;
-    win_x = CLAMP(pill_cx - PANEL_W / 2, mx, mx + mw - PANEL_W);
-    win_y = anchor_bottom ? pill_y + PILL_H - WIN_H : pill_y;
+    win_x = CLAMP(pill_cx - PANEL_W / 2, mx, mx + mw - PANEL_W) - MARGIN;
+    win_y = (anchor_bottom ? pill_y + PILL_H - WIN_H : pill_y) - MARGIN;
     XMoveWindow(dpy, win, win_x, win_y);
 }
 
 static void visible_rect(double *x, double *y, double *w, double *h) {
     *w = cur_w;
     *h = cur_h;
-    *x = CLAMP(pill_cx - win_x - cur_w / 2, 0, PANEL_W - cur_w);
-    *y = anchor_bottom ? WIN_H - cur_h : 0;
+    *x = CLAMP(pill_cx - win_x - cur_w / 2, MARGIN, MARGIN + PANEL_W - cur_w);
+    *y = MARGIN + (anchor_bottom ? WIN_H - cur_h : 0);
 }
 
 static void update_input_shape(void) {
@@ -365,8 +397,10 @@ static Hit hit_test(int wx, int wy) {
         }
         return (Hit){HIT_ALERT, 0};
     }
-    if (openness < 0.6) return (Hit){HIT_CARD, 0};
+    if (openness < 0.6)
+        return (Hit){fun && (!pill_text() || x >= w - FACE_W - 4) ? HIT_FACE : HIT_CARD, 0};
     if (y < 22 && x >= PANEL_W - 34) return (Hit){HIT_OFF, 0};
+    if (fun && y < 22 && x >= PANEL_W - 84 && x < PANEL_W - 38) return (Hit){HIT_FACE, 0};
     if (y < 86) {
         if (cur && y >= 22 && y < 58 && x >= PANEL_W - PAD - 90 && x < PANEL_W - PAD)
             return (Hit){HIT_PREV + (int)((x - (PANEL_W - PAD - 90)) / 30), 0};
@@ -588,6 +622,7 @@ static void draw_power(cairo_t *cr, gboolean on) {
 static void draw_panel(cairo_t *cr, Hit hot) {
     draw_art(cr, PAD, PAD, ART, 8);
     draw_power(cr, hot.kind == HIT_OFF);
+    if (fun && hot.kind != HIT_OFF) draw_face(cr, PANEL_W - 60, 13, 0.85);
     double tx = PAD + ART + 12;
     if (cur) {
         int tw = PANEL_W - PAD - 96 - tx;
@@ -711,19 +746,124 @@ static void draw_alert(cairo_t *cr, double w, Hit hot) {
     }
 }
 
-static void draw_pill(cairo_t *cr, double w) {
+static Mood mood_now(void) {
+    if (test_mood >= 0) return test_mood;
+    if (drop_over) return M_OPEN;
+    if (mood != M_AWAKE) return mood;
+    return sweating ? M_SWEAT : asleep ? M_SLEEP : M_AWAKE;
+}
+
+static void draw_face(cairo_t *cr, double cx, double cy, double s) {
+    Mood m = mood_now();
+    double bite = fabs(sin((g_get_monotonic_time() - mood_at) / 1e6 * 10)); /* chewing */
+    cairo_save(cr);
+    cairo_translate(cr, cx, cy);
+    cairo_scale(cr, s, s);
+    cairo_new_path(cr);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_set_line_width(cr, 1.5);
+    for (int side = -1; side <= 1; side += 2) {
+        double ex = side * 5.5, ey = m == M_OPEN || m == M_CHOMP ? -6 : -2.5;
+        cairo_set_source_rgb(cr, 1, 1, 1);
+        if (m == M_FAINT) {
+            cairo_move_to(cr, ex - 2.5, ey - 2.5); cairo_line_to(cr, ex + 2.5, ey + 2.5);
+            cairo_move_to(cr, ex + 2.5, ey - 2.5); cairo_line_to(cr, ex - 2.5, ey + 2.5);
+            cairo_stroke(cr);
+        } else if (m == M_HAPPY || m == M_CHOMP) {
+            cairo_arc(cr, ex, ey + 1.5, 3, G_PI + 0.3, -0.3);
+            cairo_stroke(cr);
+        } else if (m == M_SLEEP || blinking) {
+            cairo_arc(cr, ex, ey - 1, 3, 0.5, G_PI - 0.5);
+            cairo_stroke(cr);
+        } else {
+            cairo_arc(cr, ex, ey, 4, 0, 2 * G_PI);
+            cairo_fill(cr);
+            cairo_set_source_rgb(cr, 0.08, 0.08, 0.12);
+            cairo_arc(cr, ex + gaze_x * 1.9, ey + gaze_y * 1.9, 2.1, 0, 2 * G_PI);
+            cairo_fill(cr);
+        }
+        if (m == M_ANNOYED) { /* brows */
+            cairo_set_source_rgb(cr, 1, 1, 1);
+            cairo_set_line_width(cr, 2);
+            cairo_move_to(cr, side * 1.8, ey - 3); cairo_line_to(cr, side * 9, ey - 6.5);
+            cairo_stroke(cr);
+            cairo_set_line_width(cr, 1.5);
+        }
+    }
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    if (m == M_OPEN || m == M_CHOMP) {
+        double gape = m == M_OPEN ? 6.5 : 1 + 4.5 * bite;
+        cairo_save(cr);
+        cairo_translate(cr, 0, 5.5);
+        cairo_scale(cr, 7, gape);
+        cairo_arc(cr, 0, 0, 1, 0, 2 * G_PI);
+        cairo_restore(cr);
+        cairo_set_source_rgb(cr, 0.1, 0.03, 0.06);
+        cairo_fill_preserve(cr);
+        cairo_set_source_rgb(cr, 1, 1, 1);
+        cairo_stroke(cr);
+    } else if (m == M_SLEEP) {
+        cairo_arc(cr, 0, 5, 1.3, 0, 2 * G_PI);
+        cairo_stroke(cr);
+        cairo_set_line_width(cr, 1.1); /* z */
+        cairo_move_to(cr, 9, -9.5); cairo_line_to(cr, 12.5, -9.5);
+        cairo_line_to(cr, 9, -5.5); cairo_line_to(cr, 12.5, -5.5);
+        cairo_stroke(cr);
+    } else if (m == M_FAINT || m == M_SWEAT) {
+        cairo_move_to(cr, -4, 6);
+        cairo_curve_to(cr, -2, 3.5, -1.5, 8, 0, 5.5);
+        cairo_curve_to(cr, 1.5, 3.5, 2, 8, 4, 5.5);
+        cairo_stroke(cr);
+    } else if (m == M_ANNOYED) {
+        cairo_arc(cr, 0, 8.5, 3.2, G_PI + 0.4, -0.4);
+        cairo_stroke(cr);
+    } else {
+        cairo_arc(cr, 0, 3, m == M_HAPPY ? 4 : 2.8, 0.35, G_PI - 0.35);
+        cairo_stroke(cr);
+    }
+    if (m == M_SWEAT) {
+        cairo_set_source_rgb(cr, 0.45, 0.8, 1);
+        cairo_move_to(cr, 12.5, -11);
+        cairo_curve_to(cr, 18, -1.5, 7, -1.5, 12.5, -11);
+        cairo_fill(cr);
+    }
+    cairo_restore(cr);
+}
+
+static void draw_pill(cairo_t *cr, double w, double h) {
     const char *t = pill_text();
+    if (!t && fun) {
+        draw_face(cr, w / 2, h / 2, 1);
+        return;
+    }
     if (!t) {
         for (int i = -1; i <= 1; i++) {
-            cairo_arc(cr, w / 2 + i * 8, PILL_H / 2, 2, 0, 2 * G_PI);
+            cairo_arc(cr, w / 2 + i * 8, h / 2, 2, 0, 2 * G_PI);
             cairo_set_source_rgba(cr, 1, 1, 1, 0.6);
             cairo_fill(cr);
         }
         return;
     }
-    draw_art(cr, 5, 5, 22, 11);
-    text_at(cr, t, F_PILL, 35, PILL_H / 2, MAX(1, (int)w - 35 - 12),
+    draw_art(cr, 5, h / 2 - 11, 22, 11);
+    text_at(cr, t, F_PILL, 35, h / 2, MAX(1, (int)w - 35 - 12 - (fun ? FACE_W : 0)),
             cur && !cur->playing && !toast ? 0.6 : 0.95);
+    if (fun) draw_face(cr, w - 22, h / 2, 1 + CLAMP((h - PILL_H) / 60, 0, 0.3));
+}
+
+static void draw_confetti(cairo_t *cr) {
+    static const double hue[][3] = {{1, 0.35, 0.4}, {1, 0.8, 0.25}, {0.35, 0.85, 0.5},
+                                    {0.35, 0.65, 1}, {0.8, 0.5, 1}};
+    for (int i = 0; i < CONFETTI; i++) {
+        if (bits[i].life <= 0) continue;
+        const double *c = hue[bits[i].hue];
+        cairo_save(cr);
+        cairo_translate(cr, bits[i].x, bits[i].y);
+        cairo_rotate(cr, bits[i].life * 7 + i);
+        cairo_set_source_rgba(cr, c[0], c[1], c[2], MIN(1, bits[i].life * 2));
+        cairo_rectangle(cr, -3, -2, 6, 4);
+        cairo_fill(cr);
+        cairo_restore(cr);
+    }
 }
 
 static void draw(void) {
@@ -734,7 +874,9 @@ static void draw(void) {
 
     cairo_t *cr = cairo_create(surf);
     cairo_push_group(cr);
-    rrect(cr, x, y, w, h, 16 + 2 * MAX(openness, alertness));
+    cairo_save(cr);
+    /* only the outline wobbles: rescaling the text every frame would be costly */
+    rrect(cr, x - wob * 11, y + wob * 4.5, w + wob * 22, h - wob * 9, 16 + 2 * MAX(openness, alertness));
     cairo_clip_preserve(cr);
     cairo_set_source_rgba(cr, tint[0], tint[1], tint[2], 0.78 + 0.14 * MAX(openness, alertness));
     cairo_fill_preserve(cr);
@@ -747,7 +889,7 @@ static void draw(void) {
     double big = MAX(openness, alertness);
     if (big < 0.5) {
         cairo_push_group(cr);
-        draw_pill(cr, w);
+        draw_pill(cr, w, h);
         cairo_pop_group_to_source(cr);
         cairo_paint_with_alpha(cr, 1 - big * 2);
     }
@@ -764,6 +906,8 @@ static void draw(void) {
         cairo_pop_group_to_source(cr);
         cairo_paint_with_alpha(cr, (openness - 0.3) / 0.7);
     }
+    cairo_restore(cr);
+    draw_confetti(cr);
     cairo_pop_group_to_source(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_paint(cr);
@@ -787,12 +931,111 @@ static void targets(double *w, double *h) {
     if (expanded) { *w = PANEL_W; *h = panel_h(); return; }
     if (alert_on) { *w = PANEL_W; *h = alert_h(); return; }
     const char *t = pill_text();
-    *h = PILL_H;
-    *w = t ? 35 + MIN(text_width(t, F_PILL) + 2, toast ? PILL_TOAST_MAX : PILL_TEXT_MAX) + 12
+    *h = drop_over && fun ? 46 : PILL_H; /* open wide */
+    *w = t ? (fun ? FACE_W : 0) + 35 + MIN(text_width(t, F_PILL) + 2, toast ? PILL_TOAST_MAX : PILL_TEXT_MAX) + 12
            : PILL_EMPTY_W;
 }
 
 static double target_w, target_h;
+static void save_position(void) {
+    g_autofree char *s = g_strdup_printf("%d %d\n", pill_cx, pill_y);
+    save_file("position", s);
+}
+
+static gboolean go_home(gpointer u) {
+    (void)u;
+    home_id = 0;
+    homing = TRUE;
+    wake();
+    return G_SOURCE_REMOVE;
+}
+
+static void landed(void) {
+    flying = homing = FALSE;
+    place(TRUE);
+    update_input_shape();
+    if (huff) { /* it comes back once it has calmed down */
+        huff = FALSE;
+        home_id = g_timeout_add(1500, go_home, NULL);
+        return;
+    }
+    if (bounces >= 3) mood_set(M_FAINT, 2000);
+    save_position();
+    inside = FALSE; /* so the panel opens if it came to rest under the mouse */
+    pointer_check();
+    alert_next();
+}
+
+/* Moves everything that isn't layout. Returns whether anything is still moving. */
+static gboolean fx_step(void) {
+    gint64 now = g_get_monotonic_time();
+    double dt = CLAMP((now - stepped_at) / 1e6, 0.001, 0.033);
+    gboolean busy = mood == M_CHOMP;
+    stepped_at = now;
+
+    wob_v += (-420 * wob - 15 * wob_v) * dt;
+    wob = CLAMP(wob + wob_v * dt, -1, 1);
+    if (fabs(wob) < 0.02 && fabs(wob_v) < 0.4) wob = wob_v = 0;
+    else busy = TRUE;
+
+    for (int i = 0; i < CONFETTI; i++) {
+        if (bits[i].life <= 0) continue;
+        bits[i].life -= dt;
+        bits[i].vy += 420 * dt;
+        bits[i].vx *= 1 - 1.2 * dt;
+        bits[i].x += bits[i].vx * dt;
+        bits[i].y += bits[i].vy * dt;
+        busy = TRUE;
+    }
+
+    if (flying) {
+        int mx, my, mw, mh;
+        monitor_at(pill_cx, pill_y, &mx, &my, &mw, &mh);
+        double half = MAX(cur_w / 2, 40), slow = exp(-1.8 * dt);
+        double l = mx + half, rt = mx + mw - half, t = my, b = my + mh - PILL_H;
+        fly_x += fly_vx * dt;
+        fly_y += fly_vy * dt;
+        fly_vx *= slow;
+        fly_vy *= slow;
+        if (fly_x < l || fly_x > rt) {
+            fly_x = CLAMP(fly_x, l, rt);
+            wob_v -= MIN(fabs(fly_vx) / 60, 22);
+            fly_vx *= -0.75;
+            bounces++;
+        }
+        if (fly_y < t || fly_y > b) {
+            fly_y = CLAMP(fly_y, t, b);
+            wob_v += MIN(fabs(fly_vy) / 60, 22);
+            fly_vy *= -0.75;
+            bounces++;
+        }
+        pill_cx = round(fly_x);
+        pill_y = round(fly_y);
+        if (hypot(fly_vx, fly_vy) < 40) landed();
+        else place(FALSE);
+        busy = TRUE;
+    } else if (homing) {
+        int d = home_cx - pill_cx;
+        if (abs(d) > 1) pill_cx += abs(d) < 8 ? (d > 0 ? 1 : -1) : d / 8;
+        else { pill_cx = home_cx; landed(); }
+        place(FALSE);
+        busy = TRUE;
+    }
+    return busy;
+}
+
+/* Drops every effect at once: going fullscreen, or fun switched off. */
+static void fx_stop(void) {
+    cancel(&home_id);
+    cancel(&bob_id);
+    if (huff || homing) pill_cx = home_cx;
+    if (flying || homing) save_position();
+    flying = homing = huff = FALSE;
+    wob = wob_v = 0;
+    memset(bits, 0, sizeof bits);
+    place(TRUE);
+}
+
 static gboolean anim_cb(gpointer u) {
     (void)u;
     double to = expanded ? 1 : 0, to_alert = alert_on ? 1 : 0;
@@ -800,7 +1043,8 @@ static gboolean anim_cb(gpointer u) {
     cur_h += (target_h - cur_h) * 0.28;
     openness += (to - openness) * 0.28;
     alertness += (to_alert - alertness) * 0.28;
-    gboolean done = fabs(target_w - cur_w) < 0.5 && fabs(target_h - cur_h) < 0.5 &&
+    gboolean moving = fx_step();
+    gboolean done = !moving && fabs(target_w - cur_w) < 0.5 && fabs(target_h - cur_h) < 0.5 &&
                     fabs(to - openness) < 0.01 &&
                     fabs(to_alert - alertness) < 0.01;
     if (done) { cur_w = target_w; cur_h = target_h; openness = to; alertness = to_alert; }
@@ -810,6 +1054,12 @@ static gboolean anim_cb(gpointer u) {
     return done ? G_SOURCE_REMOVE : G_SOURCE_CONTINUE;
 }
 
+static void wake(void) {
+    if (anim_id || hidden) return;
+    stepped_at = g_get_monotonic_time();
+    anim_id = g_timeout_add(16, anim_cb, NULL);
+}
+
 static void retarget(void) {
     targets(&target_w, &target_h);
     if (hidden) {
@@ -817,8 +1067,8 @@ static void retarget(void) {
         cur_w = target_w; cur_h = target_h; openness = expanded ? 1 : 0;
         alertness = alert_on ? 1 : 0;
         update_input_shape();
-    } else if (!anim_id) {
-        anim_id = g_timeout_add(16, anim_cb, NULL);
+    } else {
+        wake();
     }
 }
 
@@ -837,6 +1087,142 @@ static void show_toast(char *text, int ms) { /* takes text */
     retarget();
 }
 
+/* ---------- the blob ---------- */
+static void stir(void) { /* something happened: stay awake */
+    active_at = g_get_monotonic_time();
+    if (asleep) { asleep = FALSE; redraw(); }
+}
+
+static gboolean mood_over(gpointer u) {
+    (void)u;
+    mood_id = 0;
+    mood = M_AWAKE;
+    redraw();
+    return G_SOURCE_REMOVE;
+}
+static void mood_set(Mood m, int ms) {
+    if (!fun) return;
+    stir();
+    mood = m;
+    mood_at = g_get_monotonic_time();
+    cancel(&mood_id);
+    mood_id = g_timeout_add(ms, mood_over, NULL);
+    if (m == M_CHOMP) wake();
+    redraw();
+}
+
+static void wobble(double push) {
+    if (!fun || hidden) return;
+    wob_v = CLAMP(wob_v + push, -22, 22);
+    wake();
+}
+
+static gboolean bob(gpointer u) {
+    (void)u;
+    wobble(bobs % 2 ? -6 : 6);
+    if (--bobs > 0) return G_SOURCE_CONTINUE;
+    bob_id = 0;
+    return G_SOURCE_REMOVE;
+}
+static void bob_start(void) { /* a few beats, not the whole song */
+    if (!fun || hidden) return;
+    bobs = 10;
+    if (!bob_id) bob_id = g_timeout_add(480, bob, NULL);
+    mood_set(M_HAPPY, 5000);
+}
+
+static void confetti(void) {
+    if (!fun || hidden) return;
+    double x, y, w, h;
+    visible_rect(&x, &y, &w, &h);
+    for (int i = 0; i < CONFETTI; i++) {
+        bits[i].x = MARGIN + 40 + (PANEL_W - 80) * g_random_double();
+        bits[i].y = anchor_bottom ? WIN_H - 70 : MARGIN + 50;
+        bits[i].vx = g_random_double_range(-130, 130);
+        bits[i].vy = anchor_bottom ? g_random_double_range(-520, -250) : g_random_double_range(-200, 60);
+        bits[i].life = g_random_double_range(1, 2);
+        bits[i].hue = g_random_int_range(0, 5);
+    }
+    wake();
+}
+
+/* Where to look, when to blink, when to nap. Asks for the pointer rarely unless it's close by. */
+static gboolean gaze(gpointer u) {
+    (void)u;
+    static int last_x, last_y;
+    gint64 now = g_get_monotonic_time();
+    Window rw, cw; int rx, ry, wx, wy; unsigned mask;
+    XQueryPointer(dpy, root, &rw, &cw, &rx, &ry, &wx, &wy, &mask);
+    if (rx != last_x || ry != last_y) moved_at = now;
+    last_x = rx; last_y = ry;
+
+    double x, y, w, h;
+    visible_rect(&x, &y, &w, &h);
+    double dx = rx - (win_x + x + w - (expanded ? 60 : 22)), dy = ry - (win_y + y + 14);
+    double dist = hypot(dx, dy), gx = 0, gy = 0;
+    gboolean close = dist < 350;
+    if (close && now - moved_at < 1000000) stir();
+    if (close && dist > 1) {
+        double pull = MIN(1, dist / 40);
+        gx = round(dx / dist * pull * 4) / 4; /* quarter steps: fewer repaints */
+        gy = round(dy / dist * pull * 4) / 4;
+    }
+    gboolean doze = !(cur && cur->playing) && now - active_at > nap * G_USEC_PER_SEC;
+    gboolean shut = !blinking && !doze && now > blink_at;
+    if (gx != gaze_x || gy != gaze_y || doze != asleep || shut != blinking) redraw();
+    gaze_x = gx; gaze_y = gy; asleep = doze; blinking = shut;
+    if (shut) blink_at = now + g_random_int_range(4, 10) * G_USEC_PER_SEC;
+
+    gint64 still = now - moved_at;
+    int ms = shut ? 130 : still < 1500000 ? (close ? 50 : 250) : still < 60000000 ? 500 : 1500;
+    gaze_id = g_timeout_add(ms, gaze, NULL);
+    return G_SOURCE_REMOVE;
+}
+static void gaze_start(void) {
+    cancel(&gaze_id);
+    if (fun && !hidden) gaze(NULL);
+}
+
+static void fly(double vx, double vy) {
+    fly_x = pill_cx; fly_y = pill_y;
+    fly_vx = vx; fly_vy = vy;
+    bounces = 0;
+    flying = TRUE;
+    wobble(fabs(vx) > fabs(vy) ? 8 : -8);
+    wake();
+}
+
+static void poke(void) {
+    gint64 now = g_get_monotonic_time();
+    pokes = now - poked_at < 2 * G_USEC_PER_SEC ? pokes + 1 : 1;
+    poked_at = now;
+    wobble(14);
+    if (pokes < 5) { mood_set(M_HAPPY, 900); return; }
+    pokes = 0;
+    mood_set(M_ANNOYED, 3800);
+    huff_until = now + 3500000;
+    int mx, my, mw, mh;
+    monitor_at(pill_cx, pill_y, &mx, &my, &mw, &mh);
+    home_cx = pill_cx;
+    huff = TRUE;
+    fly(pill_cx < mx + mw / 2 ? 900 : -900, 0);
+    inside = FALSE;
+    cancel(&hover_id);
+    if (expanded) do_collapse(NULL);
+}
+
+static void fun_set(gboolean on) {
+    fun = on;
+    if (!on) { cancel(&mood_id); mood = M_AWAKE; fx_stop(); save_file("plain", ""); }
+    else {
+        g_autofree char *path = config_path("plain");
+        unlink(path);
+        stir();
+    }
+    gaze_start();
+    show_toast(g_strdup(on ? "Fun is on" : "Serious mode"), 1500);
+}
+
 /* ---------- pop-ups ---------- */
 static void alert_free(Alert *a) {
     if (!a) return;
@@ -848,6 +1234,7 @@ static gboolean alert_end(gpointer u) {
     (void)u;
     alert_id = 0;
     alert_on = FALSE;
+    if (alert->kind == ALERT_CMD) mood_set(alert->bad ? M_FAINT : M_HAPPY, 4000);
     retarget();
     alert_next();
     return G_SOURCE_REMOVE;
@@ -865,7 +1252,7 @@ static gboolean same_process(int pid, guint64 start);
 
 /* Waits while the panel is open, another pop-up is up, or an app is fullscreen. */
 static void alert_next(void) {
-    if (alert_on || expanded || hidden) return;
+    if (alert_on || expanded || hidden || dragging || flying || homing) return;
     Alert *a;
     while ((a = g_queue_pop_head(&alerts)) && a->pid && !same_process(a->pid, a->start))
         alert_free(a); /* it quit while waiting its turn */
@@ -877,6 +1264,7 @@ static void alert_next(void) {
     cancel(&hover_id);
     alert_timer();
     retarget();
+    if (a->party) confetti();
 }
 
 static void alert_push(Alert *a) { /* takes a */
@@ -957,7 +1345,10 @@ static gboolean on_done(int fd, GIOCondition c, gpointer u) {
     g_autofree char *valid = g_utf8_make_valid(f[2], -1), *took = duration(MAX(0, atoi(f[1])));
     Alert *a = g_new0(Alert, 1);
     a->kind = ALERT_CMD;
+    static gboolean failed_before;
     a->bad = status != 0;
+    a->party = !status && (failed_before || atoi(f[1]) >= 60); /* worth celebrating */
+    failed_before = status != 0;
     a->ms = 8000;
     a->title = preview(valid);
     a->detail = status ? g_strdup_printf("Failed with code %d after %s", status, took)
@@ -1249,6 +1640,9 @@ static gboolean look(gpointer u) {
     double secs = (t - looked_at) / 1e6;
     gboolean cpu = busy_before &&
                    (busy - busy_before) / (double)sysconf(_SC_CLK_TCK) / secs >= HOG_CORES;
+    gboolean hot = busy_before && (busy - busy_before) / (double)sysconf(_SC_CLK_TCK) / secs >
+                                  0.6 * g_get_num_processors();
+    if (hot != sweating) { sweating = hot; redraw(); }
     busy_before = busy;
     looked_at = t;
 
@@ -1667,6 +2061,7 @@ static void choose_player(void) {
         position = 0;
         g_free(shown_track);
         shown_track = g_steal_pointer(&track);
+        if (cur && cur->playing) bob_start();
         if (cur && cur->playing && !expanded)
             show_toast(cur->artist && *cur->artist
                            ? g_strdup_printf("%s  ·  %s", cur->title, cur->artist)
@@ -1934,6 +2329,7 @@ static void receive_selection(XSelectionEvent *e) {
         if (!left && n && g_utf8_validate((char *)d, n, NULL) && *(p = preview((char *)d)) &&
             index_of(pins, (char *)d) < 0 && index_of(hist, (char *)d) != 0) {
             hist_add((char *)d);
+            mood_set(M_HAPPY, 1600);
             show_toast(g_strdup_printf("Copied  ·  %s", p), 1600);
             redraw();
         }
@@ -1945,7 +2341,8 @@ static void receive_selection(XSelectionEvent *e) {
 static gboolean do_expand(gpointer u) {
     (void)u;
     hover_id = 0;
-    if (alert_on) return G_SOURCE_REMOVE;
+    if (alert_on || dragging || flying || homing || g_get_monotonic_time() < huff_until)
+        return G_SOURCE_REMOVE;
     expanded = TRUE;
     tick(GINT_TO_POINTER(1));
     if (!tick_id) tick_id = g_timeout_add_seconds(1, tick, GINT_TO_POINTER(1));
@@ -2199,7 +2596,7 @@ static void drop_received(XSelectionEvent *e) {
     }
     if (e->property) XDeleteProperty(dpy, win, A_DROPPED);
     drop_finish(ok);
-    if (ok) tab = TAB_SHELF;
+    if (ok) { tab = TAB_SHELF; mood_set(M_CHOMP, 1100); wobble(8); }
     show_toast(ok ? g_strdup_printf("On the shelf  ·  %s", ((Item *)shelf->pdata[0])->label)
                   : g_strdup("Can't keep that"), 1800);
 }
@@ -2542,6 +2939,7 @@ static void on_click(Hit h, Time t) {
         break;
     case HIT_APP: app_mute(h.row); break;
     case HIT_SCAN: scan_start(t); break;
+    case HIT_FACE: poke(); break;
     case HIT_OFF:
         if (shelf->len && !off_sure) off_sure = TRUE;
         else turn_off();
@@ -2588,14 +2986,32 @@ static void check_fullscreen(void) {
     if (full) {
         note_stop();
         cancel(&alert_id);
+        cancel(&gaze_id);
+        fx_stop();
         XUnmapWindow(dpy, win);
         if (expanded || hover_id) { inside = FALSE; cancel(&hover_id); do_collapse(NULL); }
     } else {
         XMapRaised(dpy, win);
         retarget();
+        gaze_start();
         alert_timer();
         alert_next();
     }
+}
+
+/* Speed over the last moments of a drag. Holding still before letting go is not a throw. */
+static gboolean throw_speed(int x, int y, Time t, double *vx, double *vy) {
+    guint n = MIN(trail_n, G_N_ELEMENTS(trail)), from = trail_n;
+    for (guint i = 1; i <= n; i++)
+        if (t - trail[(trail_n - i) % G_N_ELEMENTS(trail)].t <= 90) from = trail_n - i;
+    if (from == trail_n) return FALSE;
+    double secs = MAX(t - trail[from % G_N_ELEMENTS(trail)].t, 16) / 1000.0;
+    *vx = (x - trail[from % G_N_ELEMENTS(trail)].x) / secs;
+    *vy = (y - trail[from % G_N_ELEMENTS(trail)].y) / secs;
+    double speed = hypot(*vx, *vy), cap = MIN(1, 3200 / MAX(speed, 1));
+    *vx *= cap;
+    *vy *= cap;
+    return speed > THROW_SPEED;
 }
 
 static void on_event(XEvent *e) {
@@ -2638,10 +3054,23 @@ static void on_event(XEvent *e) {
                     break;
                 }
                 dragging = TRUE;
+                trail_n = 0;
+                if (fun && expanded) { /* shrink to the pill, held under the pointer */
+                    press_cx = press_rx;
+                    press_py = press_ry - PILL_H / 2;
+                    inside = FALSE;
+                    cancel(&hover_id);
+                    do_collapse(NULL);
+                }
             }
             if (dragging) {
+                int ox = pill_cx, oy = pill_y;
                 pill_cx = press_cx + dx;
                 pill_y = press_py + dy;
+                trail[trail_n % G_N_ELEMENTS(trail)].x = e->xmotion.x_root;
+                trail[trail_n % G_N_ELEMENTS(trail)].y = e->xmotion.y_root;
+                trail[trail_n++ % G_N_ELEMENTS(trail)].t = e->xmotion.time;
+                wobble(CLAMP((abs(pill_cx - ox) - abs(pill_y - oy)) * 0.3, -5, 5));
                 place(FALSE);
                 update_input_shape();
             }
@@ -2660,15 +3089,20 @@ static void on_event(XEvent *e) {
                 slide_to(e->xbutton.x);
                 break;
             }
+            caught = flying || homing || home_id;
+            if (caught) { flying = homing = huff = FALSE; cancel(&home_id); }
             press_item = h.kind == HIT_SHELF && !editing ? shelf->pdata[h.row] : NULL;
             press_rx = e->xbutton.x_root; press_ry = e->xbutton.y_root;
             press_cx = pill_cx; press_py = pill_y;
+        } else if (e->xbutton.button == 3) {
+            Hit h = hit_test(e->xbutton.x, e->xbutton.y);
+            if (h.kind == HIT_FACE || (h.kind >= HIT_CARD && h.kind <= HIT_NEXT)) fun_set(!fun);
         } else if (e->xbutton.button == 4 || e->xbutton.button == 5) {
             Hit h = hit_test(e->xbutton.x, e->xbutton.y);
             int step = e->xbutton.button == 4 ? 5 : -5;
             if (h.kind == HIT_APP || h.kind == HIT_SLIDER) {
                 app_volume(h.row, ((App *)apps->pdata[h.row])->vol + step);
-            } else if (h.kind <= HIT_NEXT) {
+            } else if (h.kind <= HIT_NEXT || h.kind == HIT_FACE) {
                 vol_steps += e->xbutton.button == 4 ? 1 : -1;
                 if (!vol_id) vol_id = g_timeout_add(40, volume_flush, NULL);
             }
@@ -2682,11 +3116,15 @@ static void on_event(XEvent *e) {
         } else if (out_held) {
             out_release();
         } else if (dragging) {
+            double vx, vy;
             dragging = FALSE;
-            place(TRUE);
-            update_input_shape();
-            g_autofree char *s = g_strdup_printf("%d %d\n", pill_cx, pill_y);
-            save_file("position", s);
+            if (fun && throw_speed(e->xbutton.x_root, e->xbutton.y_root, e->xbutton.time, &vx, &vy)) {
+                fly(vx, vy);
+                break;
+            }
+            landed();
+        } else if (caught) {
+            landed();
         } else {
             on_click(hit_test(e->xbutton.x, e->xbutton.y), e->xbutton.time);
         }
@@ -2764,7 +3202,7 @@ static void x_init(void) {
         .cursor = XCreateFontCursor(dpy, XC_left_ptr),
         .event_mask = ExposureMask | EnterWindowMask | LeaveWindowMask | PointerMotionMask |
                       ButtonPressMask | ButtonReleaseMask | KeyPressMask};
-    win = XCreateWindow(dpy, root, 0, 0, PANEL_W, WIN_H, 0, 32, InputOutput, vi.visual,
+    win = XCreateWindow(dpy, root, 0, 0, PANEL_W + 2 * MARGIN, WIN_H + 2 * MARGIN, 0, 32, InputOutput, vi.visual,
                         CWOverrideRedirect | CWBackPixel | CWBorderPixel | CWColormap |
                             CWCursor | CWEventMask, &a);
     XStoreName(dpy, win, "hoverpill");
@@ -2773,7 +3211,7 @@ static void x_init(void) {
     XSetSelectionOwner(dpy, lock, win, CurrentTime);
     long xdnd = 5;
     XChangeProperty(dpy, win, D_AWARE, XA_ATOM, 32, PropModeReplace, (unsigned char *)&xdnd, 1);
-    surf = cairo_xlib_surface_create(dpy, win, vi.visual, PANEL_W, WIN_H);
+    surf = cairo_xlib_surface_create(dpy, win, vi.visual, PANEL_W + 2 * MARGIN, WIN_H + 2 * MARGIN);
 
     XSelectInput(dpy, root, PropertyChangeMask);
     XFixesSelectSelectionInput(dpy, win, A_CLIPBOARD, XFixesSetSelectionOwnerNotifyMask);
@@ -2813,6 +3251,12 @@ int main(int argc, char **argv) {
 
     hist = g_ptr_array_new_with_free_func(g_free);
     pins = g_ptr_array_new_with_free_func(g_free);
+    g_autofree char *plain = config_path("plain");
+    fun = !g_file_test(plain, G_FILE_TEST_EXISTS);
+    if (g_getenv("HOVERPILL_TEST_MOOD")) test_mood = atoi(g_getenv("HOVERPILL_TEST_MOOD"));
+    if (g_getenv("HOVERPILL_TEST_NAP")) nap = atoi(g_getenv("HOVERPILL_TEST_NAP"));
+    active_at = moved_at = g_get_monotonic_time();
+    blink_at = active_at + 5 * G_USEC_PER_SEC;
     note = g_string_new(NULL);
     apps = g_ptr_array_new_with_free_func(app_free);
     ports = g_ptr_array_new_with_free_func(port_free);
@@ -2828,6 +3272,7 @@ int main(int argc, char **argv) {
     commands_init();
     downloads_init();
     hogs_init();
+    gaze_start();
     retarget();
     malloc_trim(0);
     g_main_loop_run(g_main_loop_new(NULL, FALSE));

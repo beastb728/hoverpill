@@ -7,9 +7,10 @@ over it, and pops up when a download or slow command finishes.
 ![hoverpill](docs/screenshot.png)
 
 Written in C. It sleeps until something happens, apart from a quick look at CPU
-and memory every 15 seconds, and a refresh each second while the panel is open. Measured on Ubuntu 22.04: 11 to 17 MB resident, of which
-1 to 2 MB is its own and the rest is libraries shared with other apps. CPU use over
-an idle minute was too small to measure.
+and memory every 15 seconds, a check of where the mouse is about
+twice a second (not in serious mode), and a refresh each second while the panel is open. Measured on Ubuntu 22.04: 11 to 17 MB resident, of which
+1 to 2 MB is its own and the rest is libraries shared with other apps. It used about 0.1% of one
+CPU core over a minute of normal use.
 
 ## Use
 
@@ -43,6 +44,18 @@ the shelf once another app takes it.
 
 Text from screen works offline and needs `tesseract-ocr`. It reads English unless you change
 the `tesseract` call in the source. Esc or right-click cancels.
+
+## The blob
+
+The pill is alive. It watches your mouse when it's near, bobs along for a few beats when a
+song starts, naps when things are quiet, sweats when the CPU is busy, faints when a command
+fails, and eats what you drop on it.
+
+- **Throw it:** drag and let go while moving. It bounces off the screen edges.
+- **Poke it:** click its face. Five quick pokes and it storms off for a moment.
+- **Confetti:** when a command that took a minute or more works, or one works after a failure.
+- **Serious mode:** right-click the pill, or the song in the panel, to turn all of this off.
+  Right-click again to bring it back.
 
 ## Turning it off and on
 
@@ -108,3 +121,5 @@ Remove with `make uninstall`.
 - [x] 0.3: port list, app volume mixer
 - [x] 0.4: drop shelf, text from screen
 - [x] 0.5: turn it off and on
+- [x] 0.6: the blob, throwing, wobble, confetti
+- [ ] 0.7: guess the song, your week in music

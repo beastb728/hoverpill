@@ -27,7 +27,7 @@ chmod +x "$OUT/bin/pactl"; export PATH=$OUT/bin:$PATH; : > "$OUT/pactl.log"
 DISPLAY=${HOST_DISPLAY:-:0} Xephyr :76 -screen 920x720 -ac -no-host-grab >/dev/null 2>&1 &
 sleep 1.5
 for d in mouse keyboard; do DISPLAY=:76 xinput disable "Xephyr virtual $d"; done
-DISPLAY=:76 Xephyr :77 -screen 900x700 -ac -no-host-grab >/dev/null 2>&1 &
+DISPLAY=:76 Xephyr :77 -screen 900x700 -ac -noreset -no-host-grab >/dev/null 2>&1 &
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 sleep 1.5
 xsetroot -solid '#b9c4cf'
@@ -205,7 +205,7 @@ xsetroot -solid '#b9c4cf'
 away 4
 xdotool mousemove 450 20 mousedown 1; sleep 0.05
 for y in 200 400 600 670; do xdotool mousemove 450 $y; sleep 0.05; done
-xdotool mouseup 1; sleep 0.3
+sleep 0.3; xdotool mouseup 1; sleep 0.3
 ok "drag saves position"              '[ -s "$XDG_CONFIG_HOME/hoverpill/position" ]'
 at 450 672; sleep 1.2; shot 7-bottom
 at 100 100; sleep 4.5
@@ -224,13 +224,47 @@ at 100 100; sleep 5
 t0=$(awk '{print $14+$15}' /proc/$PILL/stat); w0=$(awk '/ctxt/{s+=$2}END{print s}' /proc/$PILL/status)
 sleep 5
 t1=$(awk '{print $14+$15}' /proc/$PILL/stat); w1=$(awk '/ctxt/{s+=$2}END{print s}' /proc/$PILL/status)
-ok "idle: no CPU, $((w1 - w0)) wakeups in 5s" '[ $t0 = $t1 ] && [ $((w1 - w0)) -le 8 ]'
+ok "idle: $((t1 - t0)) CPU ticks and $((w1 - w0)) wakeups in 5s" '[ $((t1 - t0)) -le 1 ] && [ $((w1 - w0)) -le 30 ]'
 grep -E '^(Rss|Pss|Private_Dirty|Private_Clean):' /proc/$PILL/smaps_rollup
 kill $PILL; wait $PILL 2>/dev/null
 hogtest | sleep 8 & # exists but does nothing; any amount of free memory now counts as low
 HOVERPILL_TEST_POLL=1 HOVERPILL_TEST_LOW_MEM=101 ./hoverpill 2>> "$OUT/stderr.log" & PILL=$!
 sleep 3.5; shot 15-memory
 ok "low memory pops up"               '[ $(import -window root -crop 1x300+450+400 +repage -depth 8 txt:- | grep -vcE "#B9C4CF|#000000|^# ") -gt 70 ]'
+# --- the blob
+kill $PILL; wait $PILL 2>/dev/null; sleep 4
+POS=$XDG_CONFIG_HOME/hoverpill/position; PLAIN=$XDG_CONFIG_HOME/hoverpill/plain
+where() { xwininfo -name hoverpill | awk '/Absolute upper-left X/{x=$4} /Absolute upper-left Y/{y=$4} END{print x, y}'; }
+pos() { cat "$POS"; }
+frame() { import -window root rgb:- | md5sum; } # near an edge the pill moves inside a still window
+start_at() { echo "$1 $2" > "$POS"; HOVERPILL_TEST_NAP=${3:-60} ./hoverpill 2>> "$OUT/stderr.log" & PILL=$!; sleep 1.2; }
+stop() { kill $PILL; wait $PILL 2>/dev/null; sleep 0.2; }
+away 0; start_at 300 100
+sleep 4; at 300 110; xdotool mousedown 1; sleep 0.05
+for x in 330 370 420 480; do xdotool mousemove $x 130; sleep 0.02; done
+xdotool mouseup 1; sleep 0.15; a=$(frame); b=$(frame); shot 26-thrown
+ok "a flick keeps it flying"          '[ "$a" != "$b" ]'
+away 4; read -r x y < "$POS"
+ok "it lands on screen and stays"     '[ $x -ge 40 ] && [ $x -le 860 ] && [ $y -ge 0 ] && [ $y -le 668 ] && [ "$x $y" != "300 100" ]'
+stop; start_at 300 100; sleep 4
+at 300 110; sleep 1; p0=$(where)
+for i in 1 2 3 4 5; do at 409 113; xdotool click 1; sleep 0.12; done # the face, on the panel at x 130..470
+sleep 0.3; shot 27-huff; p1=$(where); sleep 1
+ok "five pokes and it storms off"     '[ "$p0" != "$p1" ]'
+away 5
+ok "it comes back when calm"          '[ "$(where)" = "$p0" ] && [ "$(pos)" = "300 100" ]'
+stop; start_at 300 100 2; away 5; shot 28-asleep-playing
+./hoverpill --done 1 20 'make all'; sleep 1; at 300 120; xdotool click 1; away 0.4; shot 29-faint; sleep 4
+./hoverpill --done 0 20 'make all'; sleep 0.45; shot 30-confetti; sleep 10
+at 300 110; xdotool click 3; sleep 0.4; shot 31-serious
+ok "right-click turns the fun off"    '[ -e "$PLAIN" ]'
+away 2; at 300 110; xdotool mousedown 1; for x in 330 370 420 480; do xdotool mousemove $x 130; sleep 0.02; done
+xdotool mouseup 1; sleep 0.15; sleep 1
+ok "no throwing in serious mode"      '[ "$(pos)" = "480 120" ]' # exactly where it was let go
+away 1; stop; start_at 450 8; at 450 20; sleep 0.8; xdotool click 3; sleep 0.3
+ok "right-click brings it back"       '[ ! -e "$PLAIN" ]'
+away 2; echo '450 668' > "$POS"; stop; start_at 450 668
+
 # --- on and off
 up() { xwininfo -name hoverpill >/dev/null 2>&1; }
 OFF=$XDG_CONFIG_HOME/hoverpill/off
