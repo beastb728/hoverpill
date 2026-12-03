@@ -1,0 +1,62 @@
+"""A pretend MPRIS player. Logs every method call to stdout."""
+import sys
+import dbus
+import dbus.service
+from dbus.mainloop.glib import DBusGMainLoop
+from gi.repository import GLib
+
+PLAYER = "org.mpris.MediaPlayer2.Player"
+DBusGMainLoop(set_as_default=True)
+bus = dbus.SessionBus()
+name = dbus.service.BusName("org.mpris.MediaPlayer2.fake", bus)
+TRACKS = [("Midnight Drive", "The Example Band"),
+          ("A Really Long Song Title That Cannot Possibly Fit In A Pill", "Someone & Others"),
+          ("夜に駆ける", "テスト")]
+
+
+class Fake(dbus.service.Object):
+    i, playing = 0, True
+
+    def props(self):
+        title, artist = TRACKS[self.i]
+        return dbus.Dictionary({
+            "PlaybackStatus": "Playing" if self.playing else "Paused",
+            "Position": dbus.Int64(60_000_000),
+            "Metadata": dbus.Dictionary({
+                "xesam:title": title, "xesam:artist": dbus.Array([artist], signature="s"),
+                "mpris:artUrl": sys.argv[1],
+                "mpris:length": dbus.UInt64(180_000_000)}, signature="sv")}, signature="sv")
+
+    def changed(self, what):
+        print(what, flush=True)
+        p = self.props()
+        del p["Position"]
+        self.PropertiesChanged(PLAYER, p, [])
+
+    @dbus.service.method(dbus.PROPERTIES_IFACE, "s", "a{sv}")
+    def GetAll(self, iface): return self.props()
+
+    @dbus.service.method(dbus.PROPERTIES_IFACE, "ss", "v")
+    def Get(self, iface, prop): return self.props()[prop]
+
+    @dbus.service.signal(dbus.PROPERTIES_IFACE, "sa{sv}as")
+    def PropertiesChanged(self, iface, changed, invalidated): pass
+
+    @dbus.service.method(PLAYER)
+    def PlayPause(self):
+        self.playing = not self.playing
+        self.changed("PlayPause")
+
+    @dbus.service.method(PLAYER)
+    def Next(self):
+        self.i = (self.i + 1) % len(TRACKS)
+        self.changed("Next")
+
+    @dbus.service.method(PLAYER)
+    def Previous(self):
+        self.i = (self.i - 1) % len(TRACKS)
+        self.changed("Previous")
+
+
+Fake(bus, "/org/mpris/MediaPlayer2")
+GLib.MainLoop().run()
