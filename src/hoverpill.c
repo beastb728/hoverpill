@@ -39,12 +39,12 @@
 #define PAD 14
 #define ART 52
 #define NOTE_Y 88
-#define HEAD_Y 120
-#define LIST_Y 146
+#define HEAD_Y (opt[S_NOTES] ? 120 : 88)
+#define LIST_Y (HEAD_Y + 26)
 #define ROW_H 28
 #define MAX_HIST 6
 #define MAX_PINS 6
-#define WIN_H (LIST_Y + (MAX_HIST + MAX_PINS) * ROW_H + PAD)
+#define WIN_H (146 + S_ROWS * ROW_H + PAD) /* settings is the tallest page */
 #define MAX_CLIP (64 * 1024)
 #define MAX_ART (8 * 1024 * 1024)
 
@@ -79,6 +79,33 @@
 #define MPRIS_PLAYER MPRIS ".Player"
 #define MPRIS_PATH "/org/mpris/MediaPlayer2"
 #define PROPS "org.freedesktop.DBus.Properties"
+
+#define GUESS_TIME 10          /* s */
+#define GUESS_LABEL "Guess the song"
+
+/* ---------- settings ---------- */
+enum { S_FUN, S_OUTFITS, S_GUESS, S_NOTES, S_CLIP, S_SOUND, S_PORTS, S_SHELF, S_DOWNLOADS,
+       S_COMMANDS, S_HOGS, S_SIZE, S_GLASS, S_ROWS, /* the rest have no row of their own */
+       S_FOCUS = S_ROWS, S_BIRTHDAY, S_COUNT };
+static const struct { const char *key, *label; int def, values; const char *names[3]; } spec[S_COUNT] = {
+    [S_FUN] = {"fun", "Blob and fun", 1, 2, {0}},
+    [S_OUTFITS] = {"outfits", "Outfits", 1, 2, {0}},
+    [S_GUESS] = {"guess", "Guess the song", 0, 2, {0}},
+    [S_NOTES] = {"notes", "Notes and text from screen", 1, 2, {0}},
+    [S_CLIP] = {"clipboard", "Clipboard history", 1, 2, {0}},
+    [S_SOUND] = {"sound", "App volumes", 1, 2, {0}},
+    [S_PORTS] = {"ports", "Local servers", 1, 2, {0}},
+    [S_SHELF] = {"shelf", "Drop shelf", 1, 2, {0}},
+    [S_DOWNLOADS] = {"downloads", "Download pop-ups", 1, 2, {0}},
+    [S_COMMANDS] = {"commands", "Slow command pop-ups", 1, 2, {0}},
+    [S_HOGS] = {"hogs", "Busy app pop-ups", 1, 2, {0}},
+    [S_SIZE] = {"size", "Size", 1, 3, {"Small", "Normal", "Large"}},
+    [S_GLASS] = {"glass", "See-through", 1, 3, {"Less", "Normal", "More"}},
+    [S_FOCUS] = {"focus", NULL, 25, 91, {0}},        /* minutes */
+    [S_BIRTHDAY] = {"birthday", NULL, 0, 1232, {0}}, /* month * 100 + day */
+};
+static int opt[S_COUNT];
+static double scale = 1;       /* the pill is laid out at 1 and drawn at this */
 
 /* ---------- state ---------- */
 static Display *dpy;
@@ -126,7 +153,7 @@ static double tint[3] = {0.09, 0.09, 0.11}, accent[3] = {0.85, 0.85, 0.9};
 static int vol_steps;
 
 typedef struct {
-    enum { ALERT_CMD, ALERT_FILE, ALERT_HOG } kind;
+    enum { ALERT_CMD, ALERT_FILE, ALERT_HOG, ALERT_FOCUS } kind;
     char *title, *detail, *path;
     const char *btn[2];
     gboolean bad, confirm, party;
@@ -147,10 +174,10 @@ static guint note_id;
 static XIM xim;
 static XIC xic;
 
-enum { TAB_CLIP, TAB_SOUND, TAB_PORTS, TAB_SHELF };
-static const struct { const char *label; int x; } tabs[] = {
-    {"Clipboard", PAD}, {"Sound", PAD + 68}, {"Ports", PAD + 118}, {"Shelf", PAD + 164}};
-static int tab;
+enum { TAB_CLIP, TAB_SOUND, TAB_PORTS, TAB_SHELF, TABS, TAB_SETTINGS = TABS, TAB_NONE };
+static const struct { const char *label; int width, opt; } tabs[TABS] = {
+    {"Clipboard", 68, S_CLIP}, {"Sound", 50, S_SOUND}, {"Ports", 46, S_PORTS}, {"Shelf", 56, S_SHELF}};
+static int tab, tab_before;
 
 typedef struct { char *name; GArray *ids; int vol; gboolean muted; } App; /* one per app */
 static GPtrArray *apps;
@@ -190,12 +217,24 @@ static struct { double x, y, vx, vy, life; int hue; } bits[CONFETTI];
 static struct { int x, y; Time t; } trail[8]; /* recent drag points, to tell a throw */
 static guint trail_n;
 
+static enum { F_OFF, F_WORK, F_BREAK } phase; /* focus timer */
+static gint64 focus_end, focus_len;
+static guint focus_id;
+
+static gboolean guessing, note_is_guess;
+static int guess_left, streak;
+static guint guess_id;
+static char *stash;            /* a note draft, put aside while guessing */
+static gint64 party_until;
+static int test_date;
+
 static char **child_env;       /* our environment before we trimmed it */
 
 enum { HIT_NONE, HIT_CARD, HIT_PREV, HIT_PLAY, HIT_NEXT, HIT_PAUSE, HIT_CLEAR,
        HIT_ROW, HIT_PIN, HIT_NOTE, HIT_NOTES, HIT_ALERT, HIT_BTN,
        HIT_TAB, HIT_APP, HIT_SLIDER, HIT_PORT, HIT_STOP, HIT_SHELF, HIT_UNSHELF,
-       HIT_SCAN, HIT_OFF, HIT_FACE };
+       HIT_SCAN, HIT_OFF, HIT_FACE, HIT_GEAR,
+       HIT_DONE, HIT_SET, HIT_TIMER, HIT_REVEAL };
 typedef struct { int kind, row; } Hit;
 
 static void retarget(void);
@@ -207,6 +246,10 @@ static void mood_set(Mood m, int ms);
 static void confetti(void);
 static void draw_face(cairo_t *cr, double cx, double cy, double s);
 static void wake(void);
+static void draw_outfit(cairo_t *cr, double cx, double cy, double s);
+static void focus_start(int what);
+static void guess_end(gboolean right);
+static void tab_refresh(void);
 static void pointer_check(void);
 static gboolean do_collapse(gpointer u);
 
@@ -256,6 +299,45 @@ static char *preview(const char *s) {
     return g_string_free(out, FALSE);
 }
 
+static void settings_save(void) {
+    GString *out = g_string_new(NULL);
+    for (int i = 0; i < S_COUNT; i++) g_string_append_printf(out, "%s=%d\n", spec[i].key, opt[i]);
+    save_file("settings", out->str);
+    g_string_free(out, TRUE);
+}
+
+static void settings_load(void) {
+    g_autofree char *path = config_path("settings"), *text = NULL, *plain = config_path("plain");
+    for (int i = 0; i < S_COUNT; i++) opt[i] = spec[i].def;
+    if (g_file_get_contents(path, &text, NULL, NULL)) {
+        g_auto(GStrv) lines = g_strsplit(text, "\n", -1);
+        for (int l = 0; lines[l]; l++) {
+            char *eq = strchr(lines[l], '=');
+            if (!eq) continue;
+            *eq = 0;
+            for (int i = 0; i < S_COUNT; i++)
+                if (!strcmp(lines[l], spec[i].key)) opt[i] = CLAMP(atoi(eq + 1), 0, spec[i].values - 1);
+        }
+    }
+    if (!g_unlink(plain)) { opt[S_FUN] = 0; settings_save(); } /* how 0.6 stored serious mode */
+    fun = opt[S_FUN];
+    scale = (double[]){0.85, 1, 1.25}[opt[S_SIZE]];
+}
+
+static int tab_x(int i) {
+    int x = PAD;
+    for (int j = 0; j < i; j++) x += opt[tabs[j].opt] ? tabs[j].width : 0;
+    return x;
+}
+
+static void tab_fix(void) { /* never sit on a tab that has been switched off */
+    if (tab == TAB_SETTINGS || (tab < TABS && opt[tabs[tab].opt])) return;
+    for (tab = 0; tab < TABS && !opt[tabs[tab].opt]; tab++) {}
+    if (tab == TABS) tab = TAB_NONE;
+}
+
+static int px(double v) { return lround(v * scale); }
+
 static int rows(void) { return pins->len + hist->len; }
 static const char *row_text(int i) {
     return i < (int)pins->len ? pins->pdata[i] : hist->pdata[i - pins->len];
@@ -263,7 +345,8 @@ static const char *row_text(int i) {
 static int alert_h(void) { return alert->btn[0] ? 92 : 60; }
 static int list_rows(void) {
     return tab == TAB_SOUND ? (int)apps->len : tab == TAB_PORTS ? (int)ports->len
-         : tab == TAB_SHELF ? (int)shelf->len : rows();
+         : tab == TAB_SHELF ? (int)shelf->len : tab == TAB_SETTINGS ? S_ROWS
+         : tab == TAB_NONE ? 0 : rows();
 }
 static int panel_h(void) { return LIST_Y + MAX(list_rows(), 1) * ROW_H + PAD - 4; }
 
@@ -311,6 +394,7 @@ static int text_width(const char *s, const char *font) {
 static const char *pill_text(void) {
     if (drop_over) return "Drop to keep it here";
     if (toast) return toast;
+    if (guessing) return GUESS_LABEL;
     return cur && cur->title ? cur->title : NULL;
 }
 
@@ -341,24 +425,24 @@ static void place(gboolean settle) {
     int mx, my, mw, mh;
     monitor_at(pill_cx, pill_y, &mx, &my, &mw, &mh);
     pill_cx = CLAMP(pill_cx, mx + 40, mx + mw - 40);
-    pill_y = CLAMP(pill_y, my, my + mh - PILL_H);
-    if (settle) anchor_bottom = pill_y + WIN_H > my + mh && pill_y > my + mh / 2;
-    win_x = CLAMP(pill_cx - PANEL_W / 2, mx, mx + mw - PANEL_W) - MARGIN;
-    win_y = (anchor_bottom ? pill_y + PILL_H - WIN_H : pill_y) - MARGIN;
+    pill_y = CLAMP(pill_y, my, my + mh - px(PILL_H));
+    if (settle) anchor_bottom = pill_y + px(WIN_H) > my + mh && pill_y > my + mh / 2;
+    win_x = CLAMP(pill_cx - px(PANEL_W) / 2, mx, mx + mw - px(PANEL_W)) - px(MARGIN);
+    win_y = (anchor_bottom ? pill_y + px(PILL_H) - px(WIN_H) : pill_y) - px(MARGIN);
     XMoveWindow(dpy, win, win_x, win_y);
 }
 
 static void visible_rect(double *x, double *y, double *w, double *h) {
     *w = cur_w;
     *h = cur_h;
-    *x = CLAMP(pill_cx - win_x - cur_w / 2, MARGIN, MARGIN + PANEL_W - cur_w);
+    *x = CLAMP((pill_cx - win_x) / scale - cur_w / 2, MARGIN, MARGIN + PANEL_W - cur_w);
     *y = MARGIN + (anchor_bottom ? WIN_H - cur_h : 0);
 }
 
 static void update_input_shape(void) {
     double x, y, w, h;
     visible_rect(&x, &y, &w, &h);
-    XRectangle r = {floor(x), floor(y), ceil(w), ceil(h)};
+    XRectangle r = {floor(x * scale), floor(y * scale), ceil(w * scale), ceil(h * scale)};
     XShapeCombineRectangles(dpy, win, ShapeInput, 0, 0, &r, 1, ShapeSet, Unsorted);
 }
 
@@ -399,26 +483,31 @@ static Hit hit_test(int wx, int wy) {
     }
     if (openness < 0.6)
         return (Hit){fun && (!pill_text() || x >= w - FACE_W - 4) ? HIT_FACE : HIT_CARD, 0};
-    if (y < 22 && x >= PANEL_W - 34) return (Hit){HIT_OFF, 0};
-    if (fun && y < 22 && x >= PANEL_W - 84 && x < PANEL_W - 38) return (Hit){HIT_FACE, 0};
+    if (y < 22 && x >= PANEL_W - 29) return (Hit){HIT_OFF, 0};
+    if (y < 22 && x >= PANEL_W - 51) return (Hit){HIT_GEAR, 0};
+    if (y < 22 && x >= PANEL_W - 73) return (Hit){HIT_TIMER, 0};
+    if (fun && y < 22 && x >= PANEL_W - 102) return (Hit){HIT_FACE, 0};
+    if (guessing && y >= PAD && y < PAD + ART && x < PAD + ART + 4) return (Hit){HIT_REVEAL, 0};
     if (y < 86) {
         if (cur && y >= 22 && y < 58 && x >= PANEL_W - PAD - 90 && x < PANEL_W - PAD)
             return (Hit){HIT_PREV + (int)((x - (PANEL_W - PAD - 90)) / 30), 0};
         return (Hit){HIT_CARD, 0};
     }
+    if (y < NOTE_Y) return (Hit){HIT_NONE, 0};
     if (y < HEAD_Y)
         return (Hit){x >= PANEL_W - 44 ? HIT_SCAN : x >= PANEL_W - 96 ? HIT_NOTES : HIT_NOTE, 0};
     if (y < LIST_Y) {
-        if (x < tabs[1].x - 8) return (Hit){HIT_TAB, TAB_CLIP};
-        if (x < tabs[2].x - 8) return (Hit){HIT_TAB, TAB_SOUND};
-        if (x < tabs[3].x - 8) return (Hit){HIT_TAB, TAB_PORTS};
-        if (x < tabs[3].x + 46) return (Hit){HIT_TAB, TAB_SHELF};
+        if (tab == TAB_SETTINGS) return (Hit){x >= PANEL_W - PAD - 44 ? HIT_DONE : HIT_NONE, 0};
+        for (int i = 0; i < TABS; i++)
+            if (opt[tabs[i].opt] && x >= tab_x(i) - 8 && x < tab_x(i) + tabs[i].width - 8)
+                return (Hit){HIT_TAB, i};
         if (tab == TAB_CLIP && x >= PANEL_W - PAD - 40) return (Hit){HIT_CLEAR, 0};
         if (tab == TAB_CLIP && x >= PANEL_W - PAD - 100) return (Hit){HIT_PAUSE, 0};
         return (Hit){HIT_NONE, 0};
     }
     int i = (y - LIST_Y) / ROW_H;
     if (i >= list_rows()) return (Hit){HIT_NONE, 0};
+    if (tab == TAB_SETTINGS) return (Hit){HIT_SET, i};
     if (tab == TAB_SOUND) return (Hit){x >= SLIDER_X - 8 ? HIT_SLIDER : HIT_APP, i};
     if (tab == TAB_PORTS) {
         Port *p = ports->pdata[i];
@@ -443,7 +532,12 @@ static void rrect(cairo_t *cr, double x, double y, double w, double h, double r)
 static void draw_art(cairo_t *cr, double x, double y, double size, double radius) {
     cairo_save(cr);
     rrect(cr, x, y, size, size, radius);
-    if (art_surf) {
+    if (guessing) {
+        cairo_set_source_rgba(cr, 1, 1, 1, 0.15);
+        cairo_fill(cr);
+        const char *font = size > 30 ? "Ubuntu, Sans Bold 22" : "Ubuntu, Sans Bold 10";
+        text_at(cr, "?", font, x + (size - text_width("?", font)) / 2, y + size / 2, 0, 0.9);
+    } else if (art_surf) {
         cairo_clip(cr);
         cairo_translate(cr, x, y);
         cairo_scale(cr, size / ART, size / ART);
@@ -604,53 +698,78 @@ static void draw_scan(cairo_t *cr, double cx, double cy, gboolean on) {
     cairo_stroke(cr);
 }
 
-static void draw_power(cairo_t *cr, gboolean on) {
+static void draw_icons(cairo_t *cr, Hit hot) {
     double cx = PANEL_W - 18, cy = 14;
-    if (on) {
-        const char *label = off_sure ? "Empties the shelf. Sure?" : "Turn off";
-        text_at(cr, label, F_SMALL, cx - 14 - text_width(label, F_SMALL), cy, 0, 0.9);
+    g_autofree char *hint = NULL;
+    if (hot.kind == HIT_OFF) hint = g_strdup(off_sure ? "Empties the shelf. Sure?" : "Turn off");
+    if (hot.kind == HIT_GEAR) hint = g_strdup("Settings");
+    if (hot.kind == HIT_TIMER && !phase) hint = g_strdup_printf("Focus %d min, scroll to change", opt[S_FOCUS]);
+    if (hot.kind == HIT_TIMER && phase) {
+        int left = MAX(0, (focus_end - g_get_monotonic_time()) / G_USEC_PER_SEC);
+        hint = g_strdup_printf("%d:%02d left, click to stop", left / 60, left % 60);
     }
-    cairo_set_source_rgba(cr, 1, 1, 1, on ? 1 : 0.5);
-    cairo_set_line_width(cr, 1.5);
+    if (hint) text_at(cr, hint, F_SMALL, PANEL_W - 78 - text_width(hint, F_SMALL), cy, 0, 0.9);
+    else if (fun) draw_face(cr, PANEL_W - 88, 13, 0.85);
+
     cairo_new_path(cr); /* text leaves a current point behind */
+    cairo_set_line_width(cr, 1.5);
+    cairo_set_source_rgba(cr, 1, 1, 1, hot.kind == HIT_OFF ? 1 : 0.5); /* power */
     cairo_arc(cr, cx, cy, 5, -G_PI_2 + 0.65, -G_PI_2 - 0.65 + 2 * G_PI);
     cairo_stroke(cr);
     cairo_move_to(cr, cx, cy - 6.5); cairo_line_to(cr, cx, cy - 0.5);
     cairo_stroke(cr);
+
+    cx -= 22; /* gear */
+    cairo_set_source_rgba(cr, 1, 1, 1, hot.kind == HIT_GEAR || tab == TAB_SETTINGS ? 1 : 0.5);
+    cairo_arc(cr, cx, cy, 3.8, 0, 2 * G_PI);
+    cairo_stroke(cr);
+    for (int i = 0; i < 8; i++) {
+        double a = i * G_PI / 4;
+        cairo_move_to(cr, cx + cos(a) * 4.5, cy + sin(a) * 4.5);
+        cairo_line_to(cr, cx + cos(a) * 6.6, cy + sin(a) * 6.6);
+    }
+    cairo_stroke(cr);
+
+    cx -= 22; /* stopwatch */
+    if (phase) cairo_set_source_rgb(cr, accent[0], accent[1], accent[2]);
+    else cairo_set_source_rgba(cr, 1, 1, 1, hot.kind == HIT_TIMER ? 1 : 0.5);
+    cairo_arc(cr, cx, cy + 1, 5.2, 0, 2 * G_PI);
+    cairo_stroke(cr);
+    cairo_move_to(cr, cx, cy + 1); cairo_line_to(cr, cx, cy - 2);
+    cairo_move_to(cr, cx - 2, cy - 6.5); cairo_line_to(cr, cx + 2, cy - 6.5);
+    cairo_stroke(cr);
 }
 
-static void draw_panel(cairo_t *cr, Hit hot) {
-    draw_art(cr, PAD, PAD, ART, 8);
-    draw_power(cr, hot.kind == HIT_OFF);
-    if (fun && hot.kind != HIT_OFF) draw_face(cr, PANEL_W - 60, 13, 0.85);
-    double tx = PAD + ART + 12;
-    if (cur) {
-        int tw = PANEL_W - PAD - 96 - tx;
-        gboolean has_artist = cur->artist && *cur->artist;
-        text_at(cr, cur->title ? cur->title : "Unknown", F_TITLE, tx, has_artist ? 31 : 40, tw, 1);
-        if (has_artist) text_at(cr, cur->artist, F_SMALL, tx, 50, tw, 0.7);
-        draw_buttons(cr, hot);
-        double w = PANEL_W - 2 * PAD;
-        rrect(cr, PAD, 76, w, 3, 1.5);
-        cairo_set_source_rgba(cr, 1, 1, 1, 0.16);
-        cairo_fill(cr);
-        if (cur->length > 0) {
-            double f = CLAMP((double)position / cur->length, 0, 1);
-            rrect(cr, PAD, 76, MAX(3, w * f), 3, 1.5);
-            cairo_set_source_rgb(cr, accent[0], accent[1], accent[2]);
-            cairo_fill(cr);
+static void draw_settings(cairo_t *cr, Hit hot) {
+    for (int i = 0; i < S_ROWS; i++) {
+        double cy = LIST_Y + i * ROW_H + ROW_H / 2;
+        if (hot.kind == HIT_SET && hot.row == i) row_highlight(cr, i);
+        text_at(cr, spec[i].label, F_PILL, PAD, cy, 0, 0.95);
+        if (spec[i].names[0]) {
+            const char *v = spec[i].names[opt[i]];
+            text_at(cr, v, F_PILL, PANEL_W - PAD - text_width(v, F_PILL), cy, 0, 0.7);
+            continue;
         }
-    } else {
-        text_at(cr, "Nothing playing", F_TITLE, tx, 40, 0, 0.7);
+        double x = PANEL_W - PAD - 28;
+        rrect(cr, x, cy - 8, 28, 16, 8);
+        if (opt[i]) cairo_set_source_rgb(cr, accent[0] * 0.75, accent[1] * 0.75, accent[2] * 0.75);
+        else cairo_set_source_rgba(cr, 1, 1, 1, 0.18);
+        cairo_fill(cr);
+        cairo_set_source_rgb(cr, 1, 1, 1);
+        cairo_arc(cr, x + (opt[i] ? 20 : 8), cy, 5.5, 0, 2 * G_PI);
+        cairo_fill(cr);
     }
+}
 
+static void draw_note(cairo_t *cr, Hit hot) {
     gboolean on_note = editing || hot.kind == HIT_NOTE;
     rrect(cr, PAD - 6, NOTE_Y, PANEL_W - PAD - 40, 28, 8);
     cairo_set_source_rgba(cr, 1, 1, 1, on_note ? 0.14 : 0.07);
     cairo_fill(cr);
     int note_w = PANEL_W - 2 * PAD - 92;
     if (!note->len && !editing) {
-        text_at(cr, hot.kind == HIT_SCAN ? "Copy text from the screen" : "Write a note…", F_PILL, PAD + 2, NOTE_Y + 14, 0, 0.5);
+        text_at(cr, hot.kind == HIT_SCAN ? "Copy text from the screen"
+                    : guessing ? "Type your guess…" : "Write a note…", F_PILL, PAD + 2, NOTE_Y + 14, 0, 0.5);
     } else {
         PangoLayout *l = make_layout(cr, note->str, F_PILL, note_w);
         int tw, th;
@@ -666,23 +785,64 @@ static void draw_panel(cairo_t *cr, Hit hot) {
             cairo_fill(cr);
         }
     }
-    text_at(cr, editing ? "Save" : "Notes", F_SMALL, PANEL_W - 86, NOTE_Y + 14, 0,
+    text_at(cr, editing ? (note_is_guess ? "Guess" : "Save") : "Notes", F_SMALL, PANEL_W - 86, NOTE_Y + 14, 0,
             hot.kind == HIT_NOTES ? 1 : 0.6);
     draw_scan(cr, PANEL_W - 23, NOTE_Y + 14, hot.kind == HIT_SCAN);
+}
 
+static void draw_panel(cairo_t *cr, Hit hot) {
+    draw_art(cr, PAD, PAD, ART, 8);
+    draw_icons(cr, hot);
+    double tx = PAD + ART + 12;
+    if (cur) {
+        int tw = PANEL_W - PAD - 96 - tx;
+        g_autofree char *wait = g_strdup_printf("%d s, or click the cover", guess_left);
+        const char *artist = guessing ? wait : cur->artist;
+        gboolean has_artist = artist && *artist;
+        text_at(cr, guessing ? GUESS_LABEL : cur->title ? cur->title : "Unknown", F_TITLE, tx, has_artist ? 31 : 40, tw, 1);
+        if (has_artist) text_at(cr, artist, F_SMALL, tx, 50, tw, 0.7);
+        draw_buttons(cr, hot);
+        double w = PANEL_W - 2 * PAD;
+        rrect(cr, PAD, 76, w, 3, 1.5);
+        cairo_set_source_rgba(cr, 1, 1, 1, 0.16);
+        cairo_fill(cr);
+        if (cur->length > 0) {
+            double f = CLAMP((double)position / cur->length, 0, 1);
+            rrect(cr, PAD, 76, MAX(3, w * f), 3, 1.5);
+            cairo_set_source_rgb(cr, accent[0], accent[1], accent[2]);
+            cairo_fill(cr);
+        }
+    } else {
+        text_at(cr, "Nothing playing", F_TITLE, tx, 40, 0, 0.7);
+    }
+
+    if (opt[S_NOTES]) draw_note(cr, hot);
     if (toast) {
         text_at(cr, toast, F_SMALL, PAD, HEAD_Y + 13, tab == TAB_CLIP ? 200 : 300, 0.8);
+    } else if (tab == TAB_SETTINGS) {
+        text_at(cr, "Settings", F_SMALL, PAD, HEAD_Y + 13, 0, 1);
     } else {
-        for (int i = 0; i < (int)G_N_ELEMENTS(tabs); i++) {
+        for (int i = 0; i < TABS; i++) {
+            if (!opt[tabs[i].opt]) continue;
             gboolean on = hot.kind == HIT_TAB && hot.row == i;
             g_autofree char *label = i == TAB_SHELF && shelf->len
                 ? g_strdup_printf("Shelf %u", shelf->len) : g_strdup(tabs[i].label);
-            text_at(cr, label, F_SMALL, tabs[i].x, HEAD_Y + 13, 0, i == tab || on ? 1 : 0.5);
+            text_at(cr, label, F_SMALL, tab_x(i), HEAD_Y + 13, 0, i == tab || on ? 1 : 0.5);
             if (i != tab) continue;
             cairo_set_source_rgb(cr, accent[0], accent[1], accent[2]);
-            cairo_rectangle(cr, tabs[i].x, HEAD_Y + 22, text_width(label, F_SMALL), 1.5);
+            cairo_rectangle(cr, tab_x(i), HEAD_Y + 22, text_width(label, F_SMALL), 1.5);
             cairo_fill(cr);
         }
+    }
+    if (tab == TAB_SETTINGS) {
+        text_at(cr, "Done", F_SMALL, PANEL_W - PAD - text_width("Done", F_SMALL), HEAD_Y + 13, 0,
+                hot.kind == HIT_DONE ? 1 : 0.6);
+        draw_settings(cr, hot);
+        return;
+    }
+    if (tab == TAB_NONE) {
+        text_at(cr, "Every tab is switched off", F_PILL, PAD, LIST_Y + ROW_H / 2, 0, 0.5);
+        return;
     }
     if (tab == TAB_SOUND) { draw_apps(cr, hot); return; }
     if (tab == TAB_PORTS) { draw_ports(cr, hot); return; }
@@ -713,6 +873,7 @@ static void draw_alert(cairo_t *cr, double w, Hit hot) {
     cairo_set_source_rgba(cr, c[0], c[1], c[2], 0.25);
     cairo_arc(cr, cx, cy, 14, 0, 2 * G_PI);
     cairo_fill(cr);
+    cairo_new_path(cr);
     cairo_set_source_rgb(cr, c[0], c[1], c[2]);
     cairo_set_line_width(cr, 2);
     cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
@@ -722,6 +883,9 @@ static void draw_alert(cairo_t *cr, double w, Hit hot) {
     } else if (alert->kind == ALERT_FILE) {  /* down arrow */
         cairo_move_to(cr, cx, cy - 6); cairo_line_to(cr, cx, cy + 5);
         cairo_move_to(cr, cx - 5, cy); cairo_line_to(cr, cx, cy + 5); cairo_line_to(cr, cx + 5, cy);
+    } else if (alert->kind == ALERT_FOCUS) { /* clock */
+        cairo_arc(cr, cx, cy, 7, 0, 2 * G_PI);
+        cairo_move_to(cr, cx, cy - 4); cairo_line_to(cr, cx, cy); cairo_line_to(cr, cx + 3, cy + 2);
     } else if (alert->bad) {                 /* cross */
         cairo_move_to(cr, cx - 4, cy - 4); cairo_line_to(cr, cx + 4, cy + 4);
         cairo_move_to(cr, cx + 4, cy - 4); cairo_line_to(cr, cx - 4, cy + 4);
@@ -830,6 +994,64 @@ static void draw_face(cairo_t *cr, double cx, double cy, double s) {
     cairo_restore(cr);
 }
 
+/* Hats stick out above the pill, so this is drawn on top of everything, unclipped. */
+static void draw_outfit(cairo_t *cr, double cx, double cy, double s) {
+    if (!fun || !opt[S_OUTFITS]) return;
+    g_autoptr(GDateTime) now = g_date_time_new_now_local();
+    int date = test_date ? test_date : g_date_time_get_month(now) * 100 + g_date_time_get_day_of_month(now);
+    gboolean party = date == opt[S_BIRTHDAY] || g_get_monotonic_time() < party_until;
+    gboolean nap_time = mood_now() == M_SLEEP, music = cur && cur->playing;
+    cairo_save(cr);
+    cairo_translate(cr, cx, cy);
+    cairo_scale(cr, s, s);
+    cairo_new_path(cr);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    if (phase == F_WORK) { /* reading glasses */
+        cairo_set_source_rgb(cr, 1, 0.78, 0.35);
+        cairo_set_line_width(cr, 1.4);
+        for (int side = -1; side <= 1; side += 2) {
+            cairo_new_sub_path(cr);
+            cairo_arc(cr, side * 5.7, -2.5, 5, 0, 2 * G_PI);
+        }
+        cairo_stroke(cr);
+    }
+    if (party) {
+        cairo_move_to(cr, -5.5, -8); cairo_line_to(cr, 5.5, -8); cairo_line_to(cr, 0, -20);
+        cairo_close_path(cr);
+        cairo_set_source_rgb(cr, 0.95, 0.35, 0.6);
+        cairo_fill(cr);
+        cairo_set_source_rgb(cr, 1, 0.85, 0.3);
+        cairo_set_line_width(cr, 1.6);
+        cairo_move_to(cr, -3.6, -11); cairo_line_to(cr, 3, -13);
+        cairo_stroke(cr);
+        cairo_arc(cr, 0, -20, 2.1, 0, 2 * G_PI);
+        cairo_fill(cr);
+    } else if (nap_time || (!music && date / 100 == 12)) { /* nightcap, or a Santa hat */
+        if (nap_time) cairo_scale(cr, -1, 1); /* the nightcap flops away from the z */
+        cairo_move_to(cr, -7, -8);
+        cairo_curve_to(cr, -6, -17, 2, -20, 11, -12);
+        cairo_curve_to(cr, 8, -13, 7, -12, 7, -8);
+        cairo_close_path(cr);
+        if (nap_time) cairo_set_source_rgb(cr, 0.4, 0.5, 0.95);
+        else cairo_set_source_rgb(cr, 0.88, 0.2, 0.22);
+        cairo_fill(cr);
+        cairo_set_source_rgb(cr, 1, 1, 1);
+        rrect(cr, -8, -10, 16, 3.4, 1.7);
+        cairo_fill(cr);
+        cairo_arc(cr, 11, -11.5, 2.4, 0, 2 * G_PI);
+        cairo_fill(cr);
+    } else if (music) { /* headphones */
+        cairo_set_source_rgb(cr, accent[0], accent[1], accent[2]);
+        cairo_set_line_width(cr, 2);
+        cairo_arc(cr, 0, -1, 11.5, G_PI, 2 * G_PI);
+        cairo_stroke(cr);
+        rrect(cr, -14, -3, 4.5, 8, 2);
+        rrect(cr, 9.5, -3, 4.5, 8, 2);
+        cairo_fill(cr);
+    }
+    cairo_restore(cr);
+}
+
 static void draw_pill(cairo_t *cr, double w, double h) {
     const char *t = pill_text();
     if (!t && fun) {
@@ -872,18 +1094,35 @@ static void draw(void) {
     visible_rect(&x, &y, &w, &h);
     Hit hot = inside ? hit_test(mouse_x, mouse_y) : (Hit){HIT_NONE, 0};
 
+    double glass = (double[]){0.9, 0.78, 0.55}[opt[S_GLASS]];
     cairo_t *cr = cairo_create(surf);
     cairo_push_group(cr);
+    cairo_scale(cr, scale, scale);
     cairo_save(cr);
     /* only the outline wobbles: rescaling the text every frame would be costly */
     rrect(cr, x - wob * 11, y + wob * 4.5, w + wob * 22, h - wob * 9, 16 + 2 * MAX(openness, alertness));
     cairo_clip_preserve(cr);
-    cairo_set_source_rgba(cr, tint[0], tint[1], tint[2], 0.78 + 0.14 * MAX(openness, alertness));
+    cairo_set_source_rgba(cr, tint[0], tint[1], tint[2], glass + (0.92 - glass) * MAX(openness, alertness));
     cairo_fill_preserve(cr);
     if (drop_over) cairo_set_source_rgb(cr, accent[0], accent[1], accent[2]);
     else cairo_set_source_rgba(cr, 1, 1, 1, 0.16);
     cairo_set_line_width(cr, drop_over ? 4 : 2);
     cairo_stroke(cr);
+    if (phase) { /* the border is the clock: it drains as time runs out */
+        double ow = w + wob * 22, oh = h - wob * 9;
+        double rad = MIN(16 + 2 * MAX(openness, alertness), MIN(ow, oh) / 2);
+        double around = 2 * (ow + oh) - 8 * rad + 2 * G_PI * rad;
+        double left = CLAMP((double)(focus_end - g_get_monotonic_time()) / focus_len, 0, 1);
+        double dash[] = {around * left, around};
+        rrect(cr, x - wob * 11, y + wob * 4.5, ow, oh, rad);
+        cairo_set_dash(cr, dash, 2, 0);
+        cairo_set_line_width(cr, 5);
+        if (phase == F_WORK) cairo_set_source_rgb(cr, accent[0], accent[1], accent[2]);
+        else cairo_set_source_rgb(cr, 0.4, 0.85, 0.55);
+        if (left > 0) cairo_stroke(cr);
+        cairo_new_path(cr);
+        cairo_set_dash(cr, NULL, 0, 0);
+    }
 
     cairo_translate(cr, x, y);
     double big = MAX(openness, alertness);
@@ -907,6 +1146,10 @@ static void draw(void) {
         cairo_paint_with_alpha(cr, (openness - 0.3) / 0.7);
     }
     cairo_restore(cr);
+    if (big < 0.2)
+        draw_outfit(cr, pill_text() ? x + w - 22 : x + w / 2, y + h / 2, 1 + CLAMP((h - PILL_H) / 60, 0, 0.3));
+    else if (openness > 0.9 && hot.kind != HIT_OFF && hot.kind != HIT_GEAR && hot.kind != HIT_TIMER)
+        draw_outfit(cr, x + w - 88, y + 13, 0.85);
     draw_confetti(cr);
     cairo_pop_group_to_source(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
@@ -991,8 +1234,8 @@ static gboolean fx_step(void) {
     if (flying) {
         int mx, my, mw, mh;
         monitor_at(pill_cx, pill_y, &mx, &my, &mw, &mh);
-        double half = MAX(cur_w / 2, 40), slow = exp(-1.8 * dt);
-        double l = mx + half, rt = mx + mw - half, t = my, b = my + mh - PILL_H;
+        double half = MAX(cur_w / 2 * scale, 40), slow = exp(-1.8 * dt);
+        double l = mx + half, rt = mx + mw - half, t = my, b = my + mh - px(PILL_H);
         fly_x += fly_vx * dt;
         fly_y += fly_vy * dt;
         fly_vx *= slow;
@@ -1158,7 +1401,8 @@ static gboolean gaze(gpointer u) {
 
     double x, y, w, h;
     visible_rect(&x, &y, &w, &h);
-    double dx = rx - (win_x + x + w - (expanded ? 60 : 22)), dy = ry - (win_y + y + 14);
+    double dx = rx - (win_x + (x + w - (expanded ? 88 : 22)) * scale);
+    double dy = ry - (win_y + (y + 14) * scale);
     double dist = hypot(dx, dy), gx = 0, gy = 0;
     gboolean close = dist < 350;
     if (close && now - moved_at < 1000000) stir();
@@ -1212,13 +1456,10 @@ static void poke(void) {
 }
 
 static void fun_set(gboolean on) {
-    fun = on;
-    if (!on) { cancel(&mood_id); mood = M_AWAKE; fx_stop(); save_file("plain", ""); }
-    else {
-        g_autofree char *path = config_path("plain");
-        unlink(path);
-        stir();
-    }
+    fun = opt[S_FUN] = on;
+    if (!on) { cancel(&mood_id); mood = M_AWAKE; fx_stop(); }
+    else stir();
+    settings_save();
     gaze_start();
     show_toast(g_strdup(on ? "Fun is on" : "Serious mode"), 1500);
 }
@@ -1234,7 +1475,7 @@ static gboolean alert_end(gpointer u) {
     (void)u;
     alert_id = 0;
     alert_on = FALSE;
-    if (alert->kind == ALERT_CMD) mood_set(alert->bad ? M_FAINT : M_HAPPY, 4000);
+    if (alert->kind == ALERT_CMD || alert->kind == ALERT_FOCUS) mood_set(alert->bad ? M_FAINT : M_HAPPY, 4000);
     retarget();
     alert_next();
     return G_SOURCE_REMOVE;
@@ -1264,7 +1505,7 @@ static void alert_next(void) {
     cancel(&hover_id);
     alert_timer();
     retarget();
-    if (a->party) confetti();
+    if (a->party) { party_until = g_get_monotonic_time() + 60 * G_USEC_PER_SEC; confetti(); }
 }
 
 static void alert_push(Alert *a) { /* takes a */
@@ -1339,6 +1580,7 @@ static gboolean on_done(int fd, GIOCondition c, gpointer u) {
     if (n <= 0) return G_SOURCE_CONTINUE;
     buf[n] = 0;
     if (!strcmp(buf, "off")) turn_off();
+    if (!opt[S_COMMANDS]) return G_SOURCE_CONTINUE;
     g_auto(GStrv) f = g_strsplit(buf, "\n", 3);
     if (g_strv_length(f) != 3) return G_SOURCE_CONTINUE;
     int status = atoi(f[0]);
@@ -1447,18 +1689,30 @@ static gboolean on_inotify(int fd, GIOCondition c, gpointer u) {
     return G_SOURCE_CONTINUE;
 }
 
-static void downloads_init(void) {
-    const char *d = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
-    dl_dir = d ? g_strdup(d) : g_build_filename(g_get_home_dir(), "Downloads", NULL);
-    dl_new = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+static void downloads_watch(gboolean on) {
+    static int fd = -1;
+    static guint id;
+    cancel(&id);
+    cancel(&dl_id);
+    if (fd >= 0) close(fd);
+    fd = -1;
+    if (!on) return;
+    if (!dl_dir) {
+        const char *d = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
+        dl_dir = d ? g_strdup(d) : g_build_filename(g_get_home_dir(), "Downloads", NULL);
+        dl_new = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    }
+    dl_count = 0;
+    g_hash_table_remove_all(dl_new);
+    fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (fd < 0 || inotify_add_watch(fd, dl_dir, IN_CREATE | IN_CLOSE_WRITE | IN_MOVED_FROM |
                                     IN_MOVED_TO | IN_ONLYDIR) < 0) {
         g_warning("not watching downloads in %s", dl_dir);
         if (fd >= 0) close(fd);
+        fd = -1;
         return;
     }
-    g_unix_fd_add(fd, G_IO_IN, on_inotify, NULL);
+    id = g_unix_fd_add(fd, G_IO_IN, on_inotify, NULL);
 }
 
 static void show_in_folder(const char *path) {
@@ -1672,7 +1926,15 @@ static void hogs_init(void) {
     hog_only = g_getenv("HOVERPILL_TEST_ONLY");
     seen = g_hash_table_new_full(NULL, NULL, NULL, g_free);
     told = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-    g_timeout_add_seconds(hog_poll, look, NULL);
+}
+
+static void hogs_watch(gboolean on) {
+    static guint id;
+    cancel(&id);
+    busy_before = 0;
+    sweating = FALSE;
+    g_hash_table_remove_all(seen);
+    if (on) id = g_timeout_add_seconds(hog_poll, look, NULL);
 }
 
 static void alert_button(int i) {
@@ -1684,6 +1946,10 @@ static void alert_button(int i) {
         show_in_folder(a->path);
     } else if (!strcmp(b, "Ignore")) {
         g_hash_table_add(told, g_strdup(a->name)); /* until hoverpill restarts */
+    } else if (!strcmp(b, "Break")) {
+        focus_start(F_BREAK);
+    } else if (!strcmp(b, "Focus")) {
+        focus_start(F_WORK);
     } else if (!strcmp(b, "Close")) {
         if (!a->confirm) { a->confirm = TRUE; return; } /* unsaved work may be lost */
         if (same_process(a->pid, a->start) && !kill(a->pid, SIGTERM))
@@ -1921,6 +2187,103 @@ static void tab_refresh(void) {
     else if (tab == TAB_PORTS) ports_refresh();
 }
 
+/* ---------- focus timer ---------- */
+static gboolean focus_tick(gpointer u) {
+    (void)u;
+    gint64 left = focus_end - g_get_monotonic_time();
+    focus_id = 0;
+    redraw();
+    if (left > 0) { /* the border only moves about a pixel in this time */
+        focus_id = g_timeout_add(CLAMP(left / 1000 + 5, 5, 5000), focus_tick, NULL);
+        return G_SOURCE_REMOVE;
+    }
+    gboolean worked = phase == F_WORK;
+    phase = F_OFF;
+    Alert *a = g_new0(Alert, 1);
+    a->kind = ALERT_FOCUS;
+    a->ms = 60000;
+    a->party = worked;
+    a->title = g_strdup(worked ? "Nice work, take a break" : "Break's over");
+    a->detail = worked ? g_strdup_printf("%d minutes of focus done", opt[S_FOCUS])
+                       : g_strdup("Ready for another round?");
+    a->btn[0] = "Stop";
+    a->btn[1] = worked ? "Break" : "Focus";
+    alert_push(a);
+    return G_SOURCE_REMOVE;
+}
+
+static void focus_start(int what) {
+    const char *test = g_getenv("HOVERPILL_TEST_FOCUS"); /* seconds */
+    int secs = test ? atoi(test) : what == F_WORK ? opt[S_FOCUS] * 60 : opt[S_FOCUS] >= 50 ? 600 : 300;
+    phase = what;
+    focus_len = MAX(1, secs) * G_USEC_PER_SEC;
+    focus_end = g_get_monotonic_time() + focus_len;
+    cancel(&focus_id);
+    focus_tick(NULL);
+}
+
+static void focus_toggle(void) {
+    if (!phase) { focus_start(F_WORK); return; }
+    cancel(&focus_id);
+    phase = F_OFF;
+}
+
+/* ---------- guess the song ---------- */
+static gboolean guess_tick(gpointer u) {
+    (void)u;
+    if (editing && note_is_guess) return G_SOURCE_CONTINUE; /* no rush while typing */
+    redraw();
+    if (--guess_left > 0) return G_SOURCE_CONTINUE;
+    guess_id = 0;
+    guess_end(FALSE);
+    return G_SOURCE_REMOVE;
+}
+
+static void guess_start(void) {
+    guessing = TRUE;
+    guess_left = GUESS_TIME;
+    cancel(&guess_id);
+    guess_id = g_timeout_add_seconds(1, guess_tick, NULL);
+}
+
+static void guess_stop(void) {
+    cancel(&guess_id);
+    guessing = FALSE;
+}
+
+static void guess_end(gboolean right) {
+    guess_stop();
+    streak = right ? streak + 1 : 0;
+    if (right) { mood_set(M_HAPPY, 4000); confetti(); }
+    const char *title = cur ? cur->title : "";
+    show_toast(!right ? g_strdup_printf("It was %s", title)
+               : streak > 1 ? g_strdup_printf("Yes! %d in a row  ·  %s", streak, title)
+                            : g_strdup_printf("Yes!  ·  %s", title), 4000);
+    redraw();
+}
+
+/* Letters and digits only, no accents, and without "(Remastered)", "- Live" or "feat. X". */
+static char *plain_title(const char *s) {
+    g_autofree char *split = g_utf8_normalize(s, -1, G_NORMALIZE_ALL);
+    g_autofree char *low = g_utf8_casefold(split ? split : s, -1);
+    const char *cuts[] = {"(", "[", " - ", " feat", " ft."};
+    for (guint i = 0; i < G_N_ELEMENTS(cuts); i++) {
+        char *at = strstr(low, cuts[i]);
+        if (at && at > low) *at = 0;
+    }
+    GString *out = g_string_new(NULL);
+    for (const char *c = low; *c; c = g_utf8_next_char(c))
+        if (g_unichar_isalnum(g_utf8_get_char(c))) g_string_append_unichar(out, g_utf8_get_char(c));
+    return g_string_free(out, FALSE);
+}
+
+static gboolean guess_right(const char *guess) {
+    g_autofree char *g = plain_title(guess), *t = plain_title(cur ? cur->title : "");
+    if (!*g || !*t) return FALSE;
+    /* most of the title is good enough */
+    return !strcmp(g, t) || (strstr(t, g) && g_utf8_strlen(g, -1) * 10 >= g_utf8_strlen(t, -1) * 6);
+}
+
 /* ---------- media players (MPRIS) ---------- */
 static void player_free(gpointer p) {
     Player *pl = p;
@@ -2042,6 +2405,7 @@ static gboolean tick(gpointer u) {
                                G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, 1000,
                                NULL, got_position, NULL);
     if (u) tab_refresh();
+    if (phase) redraw();
     return G_SOURCE_CONTINUE;
 }
 
@@ -2062,7 +2426,9 @@ static void choose_player(void) {
         g_free(shown_track);
         shown_track = g_steal_pointer(&track);
         if (cur && cur->playing) bob_start();
-        if (cur && cur->playing && !expanded)
+        guess_stop();
+        if (cur && cur->playing && opt[S_GUESS]) guess_start();
+        else if (cur && cur->playing && !expanded)
             show_toast(cur->artist && *cur->artist
                            ? g_strdup_printf("%s  ·  %s", cur->title, cur->artist)
                            : g_strdup(cur->title), 3500);
@@ -2213,6 +2579,7 @@ static int index_of(GPtrArray *a, const char *s) {
 }
 
 static void hist_add(const char *s) {
+    if (!opt[S_CLIP]) return;
     int i = index_of(hist, s);
     if (i >= 0) g_ptr_array_remove_index(hist, i);
     g_ptr_array_insert(hist, 0, g_strdup(s));
@@ -2371,6 +2738,7 @@ static void hover(gboolean in) {
 static void pointer_check(void) {
     Window r, c; int rx, ry, wx, wy; unsigned m;
     XQueryPointer(dpy, win, &r, &c, &rx, &ry, &wx, &wy, &m);
+    wx /= scale; wy /= scale;
     mouse_x = wx; mouse_y = wy;
     double x, y, w, h;
     visible_rect(&x, &y, &w, &h);
@@ -2382,6 +2750,8 @@ static void pointer_check(void) {
 static void note_stop(void) { /* keeps the draft */
     if (!editing) return;
     editing = FALSE;
+    if (note_is_guess) { g_string_assign(note, stash ? stash : ""); g_clear_pointer(&stash, g_free); }
+    note_is_guess = FALSE;
     cancel(&note_id);
     XUngrabKeyboard(dpy, CurrentTime);
     XUngrabPointer(dpy, CurrentTime);
@@ -2416,6 +2786,8 @@ static void note_start(Time t) {
                              XNClientWindow, win, XNFocusWindow, win, NULL);
     if (xic) XSetICFocus(xic);
     editing = TRUE;
+    note_is_guess = guessing;
+    if (guessing) { g_free(stash); stash = g_strdup(note->str); g_string_truncate(note, 0); }
     note_touch();
 }
 
@@ -2427,10 +2799,43 @@ static void note_append(const char *s) {
     }
 }
 
+/* "birthday 14 march" or "birthday march 14" in the note box */
+static gboolean note_birthday(const char *s) {
+    static const char *months[] = {"jan", "feb", "mar", "apr", "may", "jun",
+                                   "jul", "aug", "sep", "oct", "nov", "dec"};
+    g_autofree char *low = g_ascii_strdown(s, -1);
+    g_auto(GStrv) w = g_strsplit(low, " ", -1);
+    if (g_strv_length(w) != 3 || strcmp(w[0], "birthday")) return FALSE;
+    int day = 0, month = 0;
+    for (int i = 1; i < 3; i++) {
+        if (g_ascii_isdigit(*w[i])) day = atoi(w[i]);
+        else for (int m = 0; m < 12; m++) if (g_str_has_prefix(w[i], months[m])) month = m + 1;
+    }
+    if (day < 1 || day > 31 || !month) return FALSE;
+    opt[S_BIRTHDAY] = month * 100 + day;
+    settings_save();
+    show_toast(g_strdup("I'll wear my party hat that day"), 2500);
+    return TRUE;
+}
+
 static void note_save(void) {
     g_strstrip(note->str);
     note->len = strlen(note->str);
-    if (note->len) {
+    if (note_is_guess) {
+        if (guessing && note->len && !guess_right(note->str)) {
+            g_string_truncate(note, 0);
+            wobble(-12);
+            show_toast(g_strdup("Nope, try again"), 1500);
+            return;
+        }
+        gboolean right = guessing && note->len;
+        note_stop();
+        if (right) guess_end(TRUE);
+        return;
+    }
+    if (note_birthday(note->str)) {
+        g_string_truncate(note, 0);
+    } else if (note->len) {
         g_autofree char *path = notes_path();
         g_autoptr(GDateTime) now = g_date_time_new_now_local();
         g_autofree char *when = g_date_time_format(now, "%Y-%m-%d %H:%M");
@@ -2708,13 +3113,13 @@ static void drag_message(XClientMessageEvent *e) {
     if (e->message_type == D_ENTER) {
         drop_enter(e);
     } else if (e->message_type == D_POSITION && from == in_src) {
-        gboolean ok = in_type && shelf->len < MAX_ROWS;
+        gboolean ok = in_type && opt[S_SHELF] && shelf->len < MAX_ROWS;
         drag_send(in_src, D_STATUS, ok ? 3 : 2, 0, 0, ok ? D_COPY : None);
         drop_show(ok);
     } else if (e->message_type == D_LEAVE && from == in_src) {
         drop_reset(NULL);
     } else if (e->message_type == D_DROP && from == in_src) {
-        if (in_type && shelf->len < MAX_ROWS)
+        if (in_type && opt[S_SHELF] && shelf->len < MAX_ROWS)
             XConvertSelection(dpy, D_SELECTION, in_type, A_DROPPED, win,
                               in_ver >= 1 ? e->data.l[2] : CurrentTime);
         else drop_finish(FALSE);
@@ -2905,6 +3310,37 @@ static void scan_event(XEvent *e) {
     }
 }
 
+static void size_apply(void) {
+    scale = (double[]){0.85, 1, 1.25}[opt[S_SIZE]];
+    int w = px(PANEL_W + 2 * MARGIN), h = px(WIN_H + 2 * MARGIN);
+    XResizeWindow(dpy, win, w, h);
+    cairo_xlib_surface_set_size(surf, w, h);
+    place(TRUE);
+    update_input_shape();
+    draw();
+}
+
+static void setting_click(int i) {
+    opt[i] = (opt[i] + 1) % spec[i].values;
+    if (i == S_FUN) fun_set(opt[i]);
+    if (i == S_GUESS && guessing) guess_stop();
+    if (i == S_CLIP && !opt[i]) g_ptr_array_set_size(hist, 0);
+    if (i == S_DOWNLOADS) downloads_watch(opt[i]);
+    if (i == S_HOGS) hogs_watch(opt[i]);
+    if (i == S_SIZE) size_apply();
+    settings_save();
+    retarget();
+}
+
+static void tab_open(int t) {
+    if (t == TAB_SETTINGS && tab != TAB_SETTINGS) tab_before = tab;
+    tab = t;
+    tab_fix();
+    stop_pid = 0;
+    tab_refresh();
+    retarget();
+}
+
 static void on_click(Hit h, Time t) {
     if (editing && h.kind != HIT_NOTE) {
         if (h.kind == HIT_NOTES) note_save();
@@ -2931,12 +3367,12 @@ static void on_click(Hit h, Time t) {
     case HIT_PAUSE: clip_paused = !clip_paused; break;
     case HIT_CLEAR: g_ptr_array_set_size(hist, 0); retarget(); break;
     case HIT_ROW: copy_text(row_text(h.row), t); break;
-    case HIT_TAB:
-        tab = h.row;
-        stop_pid = 0;
-        tab_refresh();
-        retarget();
-        break;
+    case HIT_TAB: tab_open(h.row); break;
+    case HIT_GEAR: tab_open(tab == TAB_SETTINGS ? tab_before : TAB_SETTINGS); break;
+    case HIT_DONE: tab_open(tab_before); break;
+    case HIT_SET: setting_click(h.row); break;
+    case HIT_TIMER: focus_toggle(); break;
+    case HIT_REVEAL: guess_end(FALSE); break;
     case HIT_APP: app_mute(h.row); break;
     case HIT_SCAN: scan_start(t); break;
     case HIT_FACE: poke(); break;
@@ -3015,9 +3451,14 @@ static gboolean throw_speed(int x, int y, Time t, double *vx, double *vy) {
 }
 
 static void on_event(XEvent *e) {
+    if (e->xany.window == win) { /* from here on, the mouse is in layout units */
+        if (e->type == MotionNotify) { e->xmotion.x /= scale; e->xmotion.y /= scale; }
+        if (e->type == ButtonPress || e->type == ButtonRelease) { e->xbutton.x /= scale; e->xbutton.y /= scale; }
+        if (e->type == EnterNotify) { e->xcrossing.x /= scale; e->xcrossing.y /= scale; }
+    }
     if (e->type == xfixes_ev + XFixesSelectionNotify) {
         XFixesSelectionNotifyEvent *s = (XFixesSelectionNotifyEvent *)e;
-        if (s->owner && s->owner != win && !clip_paused)
+        if (s->owner && s->owner != win && !clip_paused && opt[S_CLIP])
             XConvertSelection(dpy, A_CLIPBOARD, A_TARGETS, A_PROP, win, s->selection_timestamp);
         return;
     }
@@ -3057,7 +3498,7 @@ static void on_event(XEvent *e) {
                 trail_n = 0;
                 if (fun && expanded) { /* shrink to the pill, held under the pointer */
                     press_cx = press_rx;
-                    press_py = press_ry - PILL_H / 2;
+                    press_py = press_ry - px(PILL_H) / 2;
                     inside = FALSE;
                     cancel(&hover_id);
                     do_collapse(NULL);
@@ -3102,6 +3543,10 @@ static void on_event(XEvent *e) {
             int step = e->xbutton.button == 4 ? 5 : -5;
             if (h.kind == HIT_APP || h.kind == HIT_SLIDER) {
                 app_volume(h.row, ((App *)apps->pdata[h.row])->vol + step);
+            } else if (h.kind == HIT_TIMER) {
+                if (!phase) opt[S_FOCUS] = CLAMP(opt[S_FOCUS] + step, 5, 90);
+                settings_save();
+                redraw();
             } else if (h.kind <= HIT_NEXT || h.kind == HIT_FACE) {
                 vol_steps += e->xbutton.button == 4 ? 1 : -1;
                 if (!vol_id) vol_id = g_timeout_add(40, volume_flush, NULL);
@@ -3202,7 +3647,7 @@ static void x_init(void) {
         .cursor = XCreateFontCursor(dpy, XC_left_ptr),
         .event_mask = ExposureMask | EnterWindowMask | LeaveWindowMask | PointerMotionMask |
                       ButtonPressMask | ButtonReleaseMask | KeyPressMask};
-    win = XCreateWindow(dpy, root, 0, 0, PANEL_W + 2 * MARGIN, WIN_H + 2 * MARGIN, 0, 32, InputOutput, vi.visual,
+    win = XCreateWindow(dpy, root, 0, 0, px(PANEL_W + 2 * MARGIN), px(WIN_H + 2 * MARGIN), 0, 32, InputOutput, vi.visual,
                         CWOverrideRedirect | CWBackPixel | CWBorderPixel | CWColormap |
                             CWCursor | CWEventMask, &a);
     XStoreName(dpy, win, "hoverpill");
@@ -3211,7 +3656,7 @@ static void x_init(void) {
     XSetSelectionOwner(dpy, lock, win, CurrentTime);
     long xdnd = 5;
     XChangeProperty(dpy, win, D_AWARE, XA_ATOM, 32, PropModeReplace, (unsigned char *)&xdnd, 1);
-    surf = cairo_xlib_surface_create(dpy, win, vi.visual, PANEL_W + 2 * MARGIN, WIN_H + 2 * MARGIN);
+    surf = cairo_xlib_surface_create(dpy, win, vi.visual, px(PANEL_W + 2 * MARGIN), px(WIN_H + 2 * MARGIN));
 
     XSelectInput(dpy, root, PropertyChangeMask);
     XFixesSelectSelectionInput(dpy, win, A_CLIPBOARD, XFixesSetSelectionOwnerNotifyMask);
@@ -3251,8 +3696,9 @@ int main(int argc, char **argv) {
 
     hist = g_ptr_array_new_with_free_func(g_free);
     pins = g_ptr_array_new_with_free_func(g_free);
-    g_autofree char *plain = config_path("plain");
-    fun = !g_file_test(plain, G_FILE_TEST_EXISTS);
+    settings_load();
+    tab_fix();
+    if (g_getenv("HOVERPILL_TEST_DATE")) test_date = atoi(g_getenv("HOVERPILL_TEST_DATE"));
     if (g_getenv("HOVERPILL_TEST_MOOD")) test_mood = atoi(g_getenv("HOVERPILL_TEST_MOOD"));
     if (g_getenv("HOVERPILL_TEST_NAP")) nap = atoi(g_getenv("HOVERPILL_TEST_NAP"));
     active_at = moved_at = g_get_monotonic_time();
@@ -3270,8 +3716,9 @@ int main(int argc, char **argv) {
     check_fullscreen();
     players_init();
     commands_init();
-    downloads_init();
+    downloads_watch(opt[S_DOWNLOADS]);
     hogs_init();
+    hogs_watch(opt[S_HOGS]);
     gaze_start();
     retarget();
     malloc_trim(0);

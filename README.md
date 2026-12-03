@@ -9,8 +9,8 @@ over it, and pops up when a download or slow command finishes.
 Written in C. It sleeps until something happens, apart from a quick look at CPU
 and memory every 15 seconds, a check of where the mouse is about
 twice a second (not in serious mode), and a refresh each second while the panel is open. Measured on Ubuntu 22.04: 11 to 17 MB resident, of which
-1 to 2 MB is its own and the rest is libraries shared with other apps. It used about 0.1% of one
-CPU core over a minute of normal use.
+1 to 2 MB is its own and the rest is libraries shared with other apps. It uses about 0.1% of one
+CPU core when left alone, and up to about 1% while the mouse moves right next to it.
 
 ## Use
 
@@ -45,6 +45,23 @@ the shelf once another app takes it.
 Text from screen works offline and needs `tesseract-ocr`. It reads English unless you change
 the `tesseract` call in the source. Esc or right-click cancels.
 
+## Settings
+
+The gear in the panel lists every feature with a switch, plus the pill's size and how
+see-through it is. Switching something off also stops its background work.
+
+## Focus timer
+
+Click the stopwatch in the panel to start 25 minutes of focus. Scroll on it first to change
+the length. The pill's border drains as time passes, then a pop-up offers a break of 5 minutes
+(10 after a session of 50 minutes or more). Click the stopwatch again to stop.
+
+## Guess the song
+
+Off until you switch it on in settings. Each new song hides its title and cover for 10
+seconds. Type your guess in the note box; most of the title is enough. Click the cover to
+give up.
+
 ## The blob
 
 The pill is alive. It watches your mouse when it's near, bobs along for a few beats when a
@@ -54,6 +71,8 @@ fails, and eats what you drop on it.
 - **Throw it:** drag and let go while moving. It bounces off the screen edges.
 - **Poke it:** click its face. Five quick pokes and it storms off for a moment.
 - **Confetti:** when a command that took a minute or more works, or one works after a failure.
+- **Outfits:** headphones while music plays, glasses while you focus, a nightcap for naps, a
+  Santa hat in December. Type `birthday 14 march` in the note box for a party hat that day.
 - **Serious mode:** right-click the pill, or the song in the panel, to turn all of this off.
   Right-click again to bring it back.
 
@@ -122,4 +141,4 @@ Remove with `make uninstall`.
 - [x] 0.4: drop shelf, text from screen
 - [x] 0.5: turn it off and on
 - [x] 0.6: the blob, throwing, wobble, confetti
-- [ ] 0.7: guess the song, your week in music
+- [x] 0.7: settings, focus timer, outfits, guess the song

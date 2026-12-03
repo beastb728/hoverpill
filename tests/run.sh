@@ -233,7 +233,7 @@ sleep 3.5; shot 15-memory
 ok "low memory pops up"               '[ $(import -window root -crop 1x300+450+400 +repage -depth 8 txt:- | grep -vcE "#B9C4CF|#000000|^# ") -gt 70 ]'
 # --- the blob
 kill $PILL; wait $PILL 2>/dev/null; sleep 4
-POS=$XDG_CONFIG_HOME/hoverpill/position; PLAIN=$XDG_CONFIG_HOME/hoverpill/plain
+POS=$XDG_CONFIG_HOME/hoverpill/position; SET=$XDG_CONFIG_HOME/hoverpill/settings
 where() { xwininfo -name hoverpill | awk '/Absolute upper-left X/{x=$4} /Absolute upper-left Y/{y=$4} END{print x, y}'; }
 pos() { cat "$POS"; }
 frame() { import -window root rgb:- | md5sum; } # near an edge the pill moves inside a still window
@@ -248,7 +248,7 @@ away 4; read -r x y < "$POS"
 ok "it lands on screen and stays"     '[ $x -ge 40 ] && [ $x -le 860 ] && [ $y -ge 0 ] && [ $y -le 668 ] && [ "$x $y" != "300 100" ]'
 stop; start_at 300 100; sleep 4
 at 300 110; sleep 1; p0=$(where)
-for i in 1 2 3 4 5; do at 409 113; xdotool click 1; sleep 0.12; done # the face, on the panel at x 130..470
+for i in 1 2 3 4 5; do at 382 113; xdotool click 1; sleep 0.12; done # the face, on the panel at x 130..470
 sleep 0.3; shot 27-huff; p1=$(where); sleep 1
 ok "five pokes and it storms off"     '[ "$p0" != "$p1" ]'
 away 5
@@ -257,13 +257,66 @@ stop; start_at 300 100 2; away 5; shot 28-asleep-playing
 ./hoverpill --done 1 20 'make all'; sleep 1; at 300 120; xdotool click 1; away 0.4; shot 29-faint; sleep 4
 ./hoverpill --done 0 20 'make all'; sleep 0.45; shot 30-confetti; sleep 10
 at 300 110; xdotool click 3; sleep 0.4; shot 31-serious
-ok "right-click turns the fun off"    '[ -e "$PLAIN" ]'
+ok "right-click turns the fun off"    'grep -qx fun=0 "$SET"'
 away 2; at 300 110; xdotool mousedown 1; for x in 330 370 420 480; do xdotool mousemove $x 130; sleep 0.02; done
 xdotool mouseup 1; sleep 0.15; sleep 1
 ok "no throwing in serious mode"      '[ "$(pos)" = "480 120" ]' # exactly where it was let go
 away 1; stop; start_at 450 8; at 450 20; sleep 0.8; xdotool click 3; sleep 0.3
-ok "right-click brings it back"       '[ ! -e "$PLAIN" ]'
+ok "right-click brings it back"       'grep -qx fun=1 "$SET"'
 away 2; echo '450 668' > "$POS"; stop; start_at 450 668
+
+# --- settings: gear at x 580, y 22; rows from y 154, 28px each
+stop; away 0; start_at 450 8; sleep 3
+row() { click 400 $((168 + $1 * 28)); }
+at 450 20; sleep 1; click 580 22; shot 32-settings
+row 8; away
+echo hi > "$D/quiet.bin"; sleep 1.5
+ok "downloads off: no pop-up"         'grep -qx downloads=0 "$SET" && [ $(height) -lt 60 ]'
+at 450 20; sleep 1; row 8; away
+echo hi > "$D/loud.bin"; sleep 1.5
+ok "downloads on again: pop-up"       '[ $(height) -gt 70 ]'
+click 340 40; away
+at 450 20; sleep 1; row 4; row 9; click 602 141; shot 33-no-clipboard; away
+put 'not recorded'; ./hoverpill --done 0 99 'make'; sleep 1
+ok "clipboard and commands off: quiet" '[ $(height) -lt 60 ]'
+at 450 20; sleep 1; click 580 22; row 4; row 9; click 602 141; click 320 141; shot 34-clipboard-back
+ok "nothing was recorded while off"   'grep -qx clipboard=1 "$SET" && [ "$(get)" = "not recorded" ]'
+away; stop
+
+# --- focus timer: stopwatch at x 558, y 22
+export HOVERPILL_TEST_FOCUS=4; start_at 450 8; sleep 3
+at 558 14; sleep 1; at 558 22; xdotool click 4; sleep 0.3; shot 35-focus-hint
+ok "scroll sets the minutes"          'grep -qx focus=30 "$SET"'
+click 558 22; away 1.2; shot 36-focusing; sleep 3.5; shot 37-break
+ok "focus ends with a pop-up"         '[ $(height) -gt 70 ]'
+click 570 75; away 1; shot 38-on-break; sleep 4
+ok "break ends with a pop-up"         '[ $(height) -gt 70 ]'
+click 490 75; away 5
+ok "stop ends the cycle"              '[ $(height) -lt 60 ]'
+stop; unset HOVERPILL_TEST_FOCUS
+
+# --- guess the song, birthdays
+sed -i 's/^guess=.*/guess=1/' "$SET"; start_at 450 8; sleep 0.5; shot 39-guess
+at 450 20; sleep 1; click 380 110; xdotool type --delay 20 'wrong song'; key Return; shot 40-nope
+xdotool type --delay 20 'a really long song title that cannot possibly fit'; key Return; sleep 0.3; shot 41-right
+ok "guesses are not saved as notes"   '! grep -qE "wrong song|really long" "$NOTES"'
+sleep 4; click 380 110; xdotool type --delay 20 'birthday 14 march'; key Return
+ok "birthday is remembered"           'grep -qx birthday=314 "$SET" && ! grep -q birthday "$NOTES"'
+click 380 110; xdotool type --delay 20 'birthday cake for sam'; key Return
+ok "other birthday notes are just notes" 'grep -q "birthday cake for sam" "$NOTES"'
+away; stop; sed -i 's/^guess=.*/guess=0/' "$SET"
+HOVERPILL_TEST_DATE=314 start_at 450 8; sleep 4; shot 42-birthday; stop
+
+# --- sizes
+for z in 0 2; do
+    sed -i "s/^size=.*/size=$z/" "$SET"; start_at 450 8; sleep 3.5
+    at 450 18; sleep 1; n=$(calls PlayPause)
+    [ $z = 2 ] && click $((450 + 111 * 125 / 100)) $((8 + 40 * 125 / 100)) || click $((450 + 111 * 85 / 100)) $((8 + 40 * 85 / 100))
+    shot 43-size-$z
+    ok "play button works at size $z"  '[ $(calls PlayPause) = $((n + 1)) ]'
+    away; stop
+done
+sed -i "s/^size=.*/size=1/" "$SET"; start_at 450 668
 
 # --- on and off
 up() { xwininfo -name hoverpill >/dev/null 2>&1; }
