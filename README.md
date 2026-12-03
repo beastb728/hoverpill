@@ -1,13 +1,15 @@
 # hoverpill
 
 A small see-through pill that floats on your Linux desktop. It shows the current
-song, and opens into music controls and clipboard history when you hover over it.
+song, opens into music controls, quick notes and clipboard history when you hover
+over it, and pops up when a download or slow command finishes.
 
 ![hoverpill](docs/screenshot.png)
 
-Written in C. It sleeps until something happens, so it uses no CPU when idle.
-Measured on Ubuntu 22.04: about 17 MB resident, of which about 2 MB is its own
-and the rest is libraries shared with other apps.
+Written in C. It sleeps until something happens, apart from a quick look at CPU
+and memory every 15 seconds. Measured on Ubuntu 22.04: 11 to 17 MB resident, of which
+1 to 2 MB is its own and the rest is libraries shared with other apps. CPU use over
+an idle minute was too small to measure.
 
 ## Use
 
@@ -19,10 +21,30 @@ and the rest is libraries shared with other apps.
 | Scroll on the song | System volume |
 | Click a clipboard row | Copy it again |
 | Click a row's pin | Keep it across restarts |
+| Click "Write a note…" | Type a line; Enter saves, Esc stops, Ctrl+V pastes |
+| Click Notes | Open `quick-notes.txt` in your Documents folder |
 | Drag | Move the pill (it remembers where) |
 
 Works with any player that supports MPRIS, such as Spotify and most browsers.
 It hides while an app is fullscreen.
+
+## Pop-ups
+
+- **Downloads:** a file finishes in your downloads folder, with Open and Folder buttons.
+- **Busy apps:** a program uses about a full CPU core for 2 minutes, or free memory drops
+  below 8%. Close asks twice, then asks the program to quit. Ignore lasts until hoverpill
+  restarts.
+- **Slow commands:** a terminal command that took 15 seconds or more finishes or fails.
+  This one is bash only and needs a line in `~/.bashrc`, after `make install`:
+
+  ```sh
+  . ~/.local/share/hoverpill/hoverpill.bash
+  ```
+
+Click a pop-up to dismiss it. Pop-ups wait while an app is fullscreen.
+
+While you type a note, hoverpill holds the keyboard, so other shortcuts pause. It lets go
+when you finish, click elsewhere, or stop typing for a minute.
 
 ## Install
 
@@ -43,6 +65,7 @@ Quit with `pkill -x hoverpill`. Remove with `make uninstall`.
 - Copies that a password manager marks as secret are skipped. Not all of them do this.
 - Pinned snippets are saved as plain text in `~/.config/hoverpill/pins`, readable only
   by you. Don't pin passwords.
+- Notes are plain text, in a file only you can read.
 - The only network use is downloading album covers when a player gives a web link.
 
 ## Test
@@ -52,6 +75,6 @@ Quit with `pkill -x hoverpill`. Remove with `make uninstall`.
 ## Plan
 
 - [x] 0.1: pill, music, copy history, pinned snippets
-- [ ] 0.2: pop-ups for resource hogs, finished commands and downloads; quick note
+- [x] 0.2: pop-ups for resource hogs, finished commands and downloads; quick note
 - [ ] 0.3: port list, app volume mixer
 - [ ] 0.4: drop shelf, text from screen

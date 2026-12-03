@@ -1,4 +1,4 @@
-VERSION = 0.1.0
+VERSION = 0.2.0
 PKGS    = x11 xext xfixes xrandr cairo-xlib pangocairo gdk-pixbuf-2.0 gio-2.0
 CFLAGS ?= -O2 -g
 PREFIX ?= $(HOME)/.local
@@ -11,6 +11,7 @@ hoverpill: src/hoverpill.c Makefile
 
 install: hoverpill
 	install -Dm755 hoverpill $(PREFIX)/bin/hoverpill
+	install -Dm644 shell/hoverpill.bash $(PREFIX)/share/hoverpill/hoverpill.bash
 
 # start hoverpill when you log in
 autostart: install
@@ -18,7 +19,7 @@ autostart: install
 	printf '[Desktop Entry]\nType=Application\nName=hoverpill\nExec=$(PREFIX)/bin/hoverpill\n' > $(AUTOSTART)
 
 uninstall:
-	rm -f $(PREFIX)/bin/hoverpill $(AUTOSTART)
+	rm -f $(PREFIX)/bin/hoverpill $(PREFIX)/share/hoverpill/hoverpill.bash $(AUTOSTART)
 
 clean:
 	rm -f hoverpill

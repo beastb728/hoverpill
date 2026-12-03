@@ -58,5 +58,13 @@ class Fake(dbus.service.Object):
         self.changed("Previous")
 
 
+class Files(dbus.service.Object):
+    """Stands in for the file manager, so "Folder" opens nothing real."""
+    @dbus.service.method("org.freedesktop.FileManager1", "ass")
+    def ShowItems(self, uris, startup_id): print("ShowItems", uris[0], flush=True)
+
+
+files_name = dbus.service.BusName("org.freedesktop.FileManager1", bus)
+Files(bus, "/org/freedesktop/FileManager1")
 Fake(bus, "/org/mpris/MediaPlayer2")
 GLib.MainLoop().run()

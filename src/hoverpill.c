@@ -1,23 +1,33 @@
 /* hoverpill - a tiny floating pill for X11: current song + clipboard history.
  *
- * Everything is event driven. The only timers are short animations, and a
- * once-a-second position refresh while the panel is open. */
+ * Nearly everything is event driven. The timers are short animations, a
+ * once-a-second position refresh while the panel is open, and a cheap look at
+ * CPU and memory every 15 seconds. */
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/cursorfont.h>
+#include <X11/keysym.h>
 #include <X11/extensions/Xfixes.h>
 #include <X11/extensions/Xrandr.h>
 #include <X11/extensions/shape.h>
 #include <cairo-xlib.h>
+#include <fcntl.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <gio/gio.h>
+#include <glib-unix.h>
 #include <glib/gstdio.h>
+#include <locale.h>
 #include <malloc.h>
 #include <math.h>
 #include <pango/pangocairo.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 /* ---------- layout ---------- */
 #define PILL_H 32
@@ -27,7 +37,9 @@
 #define PANEL_W 340
 #define PAD 14
 #define ART 52
-#define LIST_Y 112
+#define NOTE_Y 88
+#define HEAD_Y 120
+#define LIST_Y 146
 #define ROW_H 28
 #define MAX_HIST 6
 #define MAX_PINS 6
@@ -40,6 +52,18 @@
 #define DOUBLE_CLICK 250
 #define DRAG_SLOP 6
 
+#define BTN_W 72
+#define BTN_H 26
+#define BTN_Y 54
+#define MAX_ALERTS 5
+#define NOTE_MAX 1000          /* bytes */
+#define NOTE_IDLE 60           /* s, then let go of the keyboard */
+
+#define HOG_POLL 15            /* s between looks */
+#define HOG_LOOKS 8            /* busy looks in a row before speaking up: 2 min */
+#define HOG_CORES 0.9
+#define LOW_MEM 8              /* percent available */
+
 #define MPRIS "org.mpris.MediaPlayer2"
 #define MPRIS_PLAYER MPRIS ".Player"
 #define MPRIS_PATH "/org/mpris/MediaPlayer2"
@@ -51,14 +75,14 @@ static int scr, xfixes_ev, randr_ev;
 static Window root, win, active_win;
 static cairo_surface_t *surf;
 
-static Atom A_CLIPBOARD, A_TARGETS, A_UTF8, A_TEXT_UTF8, A_PROP, A_PWHINT,
+static Atom A_NOTE, A_CLIPBOARD, A_TARGETS, A_UTF8, A_TEXT_UTF8, A_PROP, A_PWHINT,
     A_ACTIVE, A_STATE, A_FULLSCREEN, A_WORKAREA;
 
 static int pill_cx, pill_y;    /* pill centre x and top y, in screen pixels */
 static int win_x, win_y;
 static gboolean anchor_bottom, hidden;
 
-static double cur_w = PILL_EMPTY_W, cur_h = PILL_H, openness;
+static double cur_w = PILL_EMPTY_W, cur_h = PILL_H, openness, alertness;
 static gboolean expanded, inside;
 static guint anim_id, hover_id, tick_id, toast_id, click_id, redraw_id, vol_id;
 
@@ -88,12 +112,39 @@ static cairo_surface_t *art_surf;
 static double tint[3] = {0.09, 0.09, 0.11}, accent[3] = {0.85, 0.85, 0.9};
 static int vol_steps;
 
+typedef struct {
+    enum { ALERT_CMD, ALERT_FILE, ALERT_HOG } kind;
+    char *title, *detail, *path;
+    const char *btn[2];
+    gboolean bad, confirm;
+    int ms;
+    int pid;                   /* for hogs; start guards against pid reuse */
+    guint64 start;
+    char *name;
+} Alert;
+
+static GQueue alerts = G_QUEUE_INIT; /* waiting */
+static Alert *alert;                 /* showing, or fading out */
+static gboolean alert_on;
+static guint alert_id;
+
+static GString *note;
+static gboolean editing;
+static guint note_id;
+static XIM xim;
+static XIC xic;
+
+static char **child_env;       /* our environment before we trimmed it */
+
 enum { HIT_NONE, HIT_CARD, HIT_PREV, HIT_PLAY, HIT_NEXT, HIT_PAUSE, HIT_CLEAR,
-       HIT_ROW, HIT_PIN };
+       HIT_ROW, HIT_PIN, HIT_NOTE, HIT_NOTES, HIT_ALERT, HIT_BTN };
 typedef struct { int kind, row; } Hit;
 
 static void retarget(void);
 static void redraw(void);
+static void alert_next(void);
+static void hover(gboolean in);
+static void note_append(const char *s);
 
 /* ---------- small helpers ---------- */
 static void cancel(guint *id) {
@@ -103,6 +154,17 @@ static void cancel(guint *id) {
 
 static char *config_path(const char *file) {
     return g_build_filename(g_get_user_config_dir(), "hoverpill", file, NULL);
+}
+
+static void launch(const char *prog, const char *arg) {
+    char *argv[] = {(char *)prog, (char *)arg, NULL};
+    g_spawn_async(NULL, argv, child_env, G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL |
+                  G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, NULL, NULL);
+}
+
+static char *notes_path(void) {
+    const char *dir = g_get_user_special_dir(G_USER_DIRECTORY_DOCUMENTS);
+    return g_build_filename(dir ? dir : g_get_home_dir(), "quick-notes.txt", NULL);
 }
 
 static void save_file(const char *file, const char *text) {
@@ -134,6 +196,7 @@ static int rows(void) { return pins->len + hist->len; }
 static const char *row_text(int i) {
     return i < (int)pins->len ? pins->pdata[i] : hist->pdata[i - pins->len];
 }
+static int alert_h(void) { return alert->btn[0] ? 92 : 60; }
 static int panel_h(void) { return LIST_Y + MAX(rows(), 1) * ROW_H + PAD - 4; }
 
 /* ---------- text ---------- */
@@ -256,12 +319,22 @@ static Hit hit_test(int wx, int wy) {
     visible_rect(&x0, &y0, &w, &h);
     double x = wx - x0, y = wy - y0;
     if (x < 0 || y < 0 || x >= w || y >= h) return (Hit){HIT_NONE, 0};
+    if (alert_on) {
+        if (alertness < 0.6) return (Hit){HIT_NONE, 0}; /* don't click what isn't there yet */
+        for (int i = 0; i < 2 && alert->btn[i]; i++) {
+            double bx = w - PAD - (2 - i) * BTN_W - (1 - i) * 8;
+            if (x >= bx && x < bx + BTN_W && y >= BTN_Y && y < BTN_Y + BTN_H)
+                return (Hit){HIT_BTN, i};
+        }
+        return (Hit){HIT_ALERT, 0};
+    }
     if (openness < 0.6) return (Hit){HIT_CARD, 0};
     if (y < 86) {
         if (cur && y >= 22 && y < 58 && x >= PANEL_W - PAD - 90 && x < PANEL_W - PAD)
             return (Hit){HIT_PREV + (int)((x - (PANEL_W - PAD - 90)) / 30), 0};
         return (Hit){HIT_CARD, 0};
     }
+    if (y < HEAD_Y) return (Hit){x >= PANEL_W - PAD - 44 ? HIT_NOTES : HIT_NOTE, 0};
     if (y < LIST_Y) {
         if (x >= PANEL_W - PAD - 40) return (Hit){HIT_CLEAR, 0};
         if (x >= PANEL_W - PAD - 100) return (Hit){HIT_PAUSE, 0};
@@ -375,11 +448,36 @@ static void draw_panel(cairo_t *cr, Hit hot) {
         text_at(cr, "Nothing playing", F_TITLE, tx, 40, 0, 0.7);
     }
 
+    gboolean on_note = editing || hot.kind == HIT_NOTE;
+    rrect(cr, PAD - 6, NOTE_Y, PANEL_W - 2 * PAD + 12, 28, 8);
+    cairo_set_source_rgba(cr, 1, 1, 1, on_note ? 0.14 : 0.07);
+    cairo_fill(cr);
+    int note_w = PANEL_W - 2 * PAD - 48;
+    if (!note->len && !editing) {
+        text_at(cr, "Write a note…", F_PILL, PAD + 2, NOTE_Y + 14, 0, 0.5);
+    } else {
+        PangoLayout *l = make_layout(cr, note->str, F_PILL, note_w);
+        int tw, th;
+        pango_layout_set_ellipsize(l, PANGO_ELLIPSIZE_START); /* typing happens at the end */
+        pango_layout_get_pixel_size(l, &tw, &th);
+        cairo_set_source_rgba(cr, 1, 1, 1, editing ? 1 : 0.7);
+        cairo_move_to(cr, PAD + 2, NOTE_Y + 14 - th / 2);
+        pango_cairo_show_layout(cr, l);
+        g_object_unref(l);
+        if (editing) {
+            cairo_set_source_rgb(cr, accent[0], accent[1], accent[2]);
+            cairo_rectangle(cr, PAD + 3 + (note->len ? tw : 0), NOTE_Y + 6, 1.5, 16);
+            cairo_fill(cr);
+        }
+    }
+    text_at(cr, editing ? "Save" : "Notes", F_SMALL, PANEL_W - PAD - 40, NOTE_Y + 14, 0,
+            hot.kind == HIT_NOTES ? 1 : 0.6);
+
     text_at(cr, toast ? toast : clip_paused ? "Clipboard (paused)" : "Clipboard",
-            F_SMALL, PAD, 99, 180, 0.6);
-    text_at(cr, clip_paused ? "Resume" : "Pause", F_SMALL, PANEL_W - PAD - 88, 99, 0,
+            F_SMALL, PAD, HEAD_Y + 13, 180, 0.6);
+    text_at(cr, clip_paused ? "Resume" : "Pause", F_SMALL, PANEL_W - PAD - 88, HEAD_Y + 13, 0,
             hot.kind == HIT_PAUSE ? 1 : 0.6);
-    text_at(cr, "Clear", F_SMALL, PANEL_W - PAD - 32, 99, 0, hot.kind == HIT_CLEAR ? 1 : 0.6);
+    text_at(cr, "Clear", F_SMALL, PANEL_W - PAD - 32, HEAD_Y + 13, 0, hot.kind == HIT_CLEAR ? 1 : 0.6);
 
     if (!rows())
         text_at(cr, "Copied text will show up here", F_PILL, PAD, LIST_Y + ROW_H / 2, 0, 0.5);
@@ -397,6 +495,46 @@ static void draw_panel(cairo_t *cr, Hit hot) {
         if (pinned || on)
             draw_pin(cr, PANEL_W - 24, y + ROW_H / 2 - 2, pinned,
                      on && hot.kind == HIT_PIN ? 1 : 0.65);
+    }
+}
+
+static void draw_alert(cairo_t *cr, double w, Hit hot) {
+    double cx = PAD + 14, cy = 30;
+    static const double good[] = {0.35, 0.8, 0.5}, bad[] = {0.95, 0.4, 0.38}, info[] = {0.4, 0.65, 1};
+    const double *c = alert->bad ? bad : alert->kind == ALERT_FILE ? info : good;
+    cairo_set_source_rgba(cr, c[0], c[1], c[2], 0.25);
+    cairo_arc(cr, cx, cy, 14, 0, 2 * G_PI);
+    cairo_fill(cr);
+    cairo_set_source_rgb(cr, c[0], c[1], c[2]);
+    cairo_set_line_width(cr, 2);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    if (alert->kind == ALERT_HOG) {          /* ! */
+        cairo_move_to(cr, cx, cy - 6); cairo_line_to(cr, cx, cy + 1);
+        cairo_move_to(cr, cx, cy + 6); cairo_line_to(cr, cx, cy + 6);
+    } else if (alert->kind == ALERT_FILE) {  /* down arrow */
+        cairo_move_to(cr, cx, cy - 6); cairo_line_to(cr, cx, cy + 5);
+        cairo_move_to(cr, cx - 5, cy); cairo_line_to(cr, cx, cy + 5); cairo_line_to(cr, cx + 5, cy);
+    } else if (alert->bad) {                 /* cross */
+        cairo_move_to(cr, cx - 4, cy - 4); cairo_line_to(cr, cx + 4, cy + 4);
+        cairo_move_to(cr, cx + 4, cy - 4); cairo_line_to(cr, cx - 4, cy + 4);
+    } else {                                 /* tick */
+        cairo_move_to(cr, cx - 5, cy); cairo_line_to(cr, cx - 1, cy + 4); cairo_line_to(cr, cx + 5, cy - 4);
+    }
+    cairo_stroke(cr);
+
+    double tx = PAD + 40;
+    text_at(cr, alert->title, F_TITLE, tx, 21, PANEL_W - PAD - tx, 1);
+    text_at(cr, alert->detail, F_SMALL, tx, 40, PANEL_W - PAD - tx, 0.7);
+    for (int i = 0; i < 2 && alert->btn[i]; i++) {
+        gboolean sure = i == 1 && alert->confirm, on = hot.kind == HIT_BTN && hot.row == i;
+        const char *label = sure ? "Sure?" : alert->btn[i];
+        double bx = w - PAD - (2 - i) * BTN_W - (1 - i) * 8;
+        rrect(cr, bx, BTN_Y, BTN_W, BTN_H, 8);
+        if (sure) cairo_set_source_rgba(cr, 0.8, 0.25, 0.25, on ? 1 : 0.85);
+        else cairo_set_source_rgba(cr, 1, 1, 1, on ? 0.24 : 0.12);
+        cairo_fill(cr);
+        text_at(cr, label, F_PILL, bx + (BTN_W - text_width(label, F_PILL)) / 2,
+                BTN_Y + BTN_H / 2, 0, 1);
     }
 }
 
@@ -423,20 +561,27 @@ static void draw(void) {
 
     cairo_t *cr = cairo_create(surf);
     cairo_push_group(cr);
-    rrect(cr, x, y, w, h, 16 + 2 * openness);
+    rrect(cr, x, y, w, h, 16 + 2 * MAX(openness, alertness));
     cairo_clip_preserve(cr);
-    cairo_set_source_rgba(cr, tint[0], tint[1], tint[2], 0.78 + 0.14 * openness);
+    cairo_set_source_rgba(cr, tint[0], tint[1], tint[2], 0.78 + 0.14 * MAX(openness, alertness));
     cairo_fill_preserve(cr);
     cairo_set_source_rgba(cr, 1, 1, 1, 0.16);
     cairo_set_line_width(cr, 2);
     cairo_stroke(cr);
 
     cairo_translate(cr, x, y);
-    if (openness < 0.5) {
+    double big = MAX(openness, alertness);
+    if (big < 0.5) {
         cairo_push_group(cr);
         draw_pill(cr, w);
         cairo_pop_group_to_source(cr);
-        cairo_paint_with_alpha(cr, 1 - openness * 2);
+        cairo_paint_with_alpha(cr, 1 - big * 2);
+    }
+    if (alert && alertness > 0.3) {
+        cairo_push_group(cr);
+        draw_alert(cr, w, hot);
+        cairo_pop_group_to_source(cr);
+        cairo_paint_with_alpha(cr, (alertness - 0.3) / 0.7);
     }
     if (openness > 0.3) {
         cairo_translate(cr, (w - PANEL_W) / 2, 0);
@@ -466,6 +611,7 @@ static void redraw(void) {
 /* ---------- animation ---------- */
 static void targets(double *w, double *h) {
     if (expanded) { *w = PANEL_W; *h = panel_h(); return; }
+    if (alert_on) { *w = PANEL_W; *h = alert_h(); return; }
     const char *t = pill_text();
     *h = PILL_H;
     *w = t ? 35 + MIN(text_width(t, F_PILL) + 2, toast ? PILL_TOAST_MAX : PILL_TEXT_MAX) + 12
@@ -475,13 +621,15 @@ static void targets(double *w, double *h) {
 static double target_w, target_h;
 static gboolean anim_cb(gpointer u) {
     (void)u;
-    double to = expanded ? 1 : 0;
+    double to = expanded ? 1 : 0, to_alert = alert_on ? 1 : 0;
     cur_w += (target_w - cur_w) * 0.28;
     cur_h += (target_h - cur_h) * 0.28;
     openness += (to - openness) * 0.28;
+    alertness += (to_alert - alertness) * 0.28;
     gboolean done = fabs(target_w - cur_w) < 0.5 && fabs(target_h - cur_h) < 0.5 &&
-                    fabs(to - openness) < 0.01;
-    if (done) { cur_w = target_w; cur_h = target_h; openness = to; }
+                    fabs(to - openness) < 0.01 &&
+                    fabs(to_alert - alertness) < 0.01;
+    if (done) { cur_w = target_w; cur_h = target_h; openness = to; alertness = to_alert; }
     update_input_shape();
     draw();
     if (done) anim_id = 0;
@@ -493,6 +641,7 @@ static void retarget(void) {
     if (hidden) {
         cancel(&anim_id);
         cur_w = target_w; cur_h = target_h; openness = expanded ? 1 : 0;
+        alertness = alert_on ? 1 : 0;
         update_input_shape();
     } else if (!anim_id) {
         anim_id = g_timeout_add(16, anim_cb, NULL);
@@ -512,6 +661,438 @@ static void show_toast(char *text, int ms) { /* takes text */
     cancel(&toast_id);
     toast_id = g_timeout_add(ms, toast_end, NULL);
     retarget();
+}
+
+/* ---------- pop-ups ---------- */
+static void alert_free(Alert *a) {
+    if (!a) return;
+    g_free(a->title); g_free(a->detail); g_free(a->path); g_free(a->name);
+    g_free(a);
+}
+
+static gboolean alert_end(gpointer u) {
+    (void)u;
+    alert_id = 0;
+    alert_on = FALSE;
+    retarget();
+    alert_next();
+    return G_SOURCE_REMOVE;
+}
+static void alert_timer(void) {
+    cancel(&alert_id);
+    if (alert_on && !inside) alert_id = g_timeout_add(alert->ms, alert_end, NULL);
+}
+static void alert_dismiss(void) {
+    cancel(&alert_id);
+    alert_end(NULL);
+}
+
+static gboolean same_process(int pid, guint64 start);
+
+/* Waits while the panel is open, another pop-up is up, or an app is fullscreen. */
+static void alert_next(void) {
+    if (alert_on || expanded || hidden) return;
+    Alert *a;
+    while ((a = g_queue_pop_head(&alerts)) && a->pid && !same_process(a->pid, a->start))
+        alert_free(a); /* it quit while waiting its turn */
+    if (!a) return;
+    alert_free(alert);
+    alert = a;
+    alert_on = TRUE;
+    alertness = 0;
+    cancel(&hover_id);
+    alert_timer();
+    retarget();
+}
+
+static void alert_push(Alert *a) { /* takes a */
+    if (g_queue_get_length(&alerts) >= MAX_ALERTS) alert_free(g_queue_pop_head(&alerts));
+    g_queue_push_tail(&alerts, a);
+    alert_next();
+}
+
+/* ---------- finished commands ---------- */
+static char *socket_path(void) {
+    const char *d = g_getenv("DISPLAY");
+    g_autofree char *name = g_strdup_printf("hoverpill%s.sock", d ? d : "");
+    char *dot = strchr(name, '.'); /* ":0.0" and ":0" are the same display */
+    if (dot && strcmp(dot, ".sock")) strcpy(dot, ".sock");
+    g_strdelimit(name, "/", '_');
+    return g_build_filename(g_get_user_runtime_dir(), name, NULL);
+}
+
+static int open_socket(struct sockaddr_un *a) {
+    g_autofree char *path = socket_path();
+    *a = (struct sockaddr_un){.sun_family = AF_UNIX};
+    if (g_strlcpy(a->sun_path, path, sizeof a->sun_path) >= sizeof a->sun_path) return -1;
+    return socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+}
+
+/* hoverpill --done STATUS SECONDS COMMAND, called by the shell hook */
+static int send_done(char **argv) {
+    struct sockaddr_un a;
+    int fd = open_socket(&a);
+    g_autofree char *msg = g_strdup_printf("%s\n%s\n%.500s", argv[0], argv[1], argv[2]);
+    if (fd >= 0) sendto(fd, msg, strlen(msg), 0, (struct sockaddr *)&a, sizeof a);
+    return 0; /* no pill running is fine */
+}
+
+static char *duration(int s) {
+    if (s < 60) return g_strdup_printf("%d s", s);
+    if (s < 3600) return g_strdup_printf("%d min %d s", s / 60, s % 60);
+    return g_strdup_printf("%d h %d min", s / 3600, s / 60 % 60);
+}
+
+static gboolean on_done(int fd, GIOCondition c, gpointer u) {
+    (void)c; (void)u;
+    char buf[1024];
+    ssize_t n = recv(fd, buf, sizeof buf - 1, 0);
+    if (n <= 0) return G_SOURCE_CONTINUE;
+    buf[n] = 0;
+    g_auto(GStrv) f = g_strsplit(buf, "\n", 3);
+    if (g_strv_length(f) != 3) return G_SOURCE_CONTINUE;
+    int status = atoi(f[0]);
+    g_autofree char *valid = g_utf8_make_valid(f[2], -1), *took = duration(MAX(0, atoi(f[1])));
+    Alert *a = g_new0(Alert, 1);
+    a->kind = ALERT_CMD;
+    a->bad = status != 0;
+    a->ms = 8000;
+    a->title = preview(valid);
+    a->detail = status ? g_strdup_printf("Failed with code %d after %s", status, took)
+                       : g_strdup_printf("Finished in %s", took);
+    alert_push(a);
+    return G_SOURCE_CONTINUE;
+}
+
+static void commands_init(void) {
+    struct sockaddr_un a;
+    int fd = open_socket(&a);
+    if (fd < 0) return;
+    unlink(a.sun_path); /* left by an earlier run; we hold the single-instance lock */
+    if (bind(fd, (struct sockaddr *)&a, sizeof a)) { g_warning("no command alerts: cannot bind socket"); return; }
+    g_unix_fd_add(fd, G_IO_IN, on_done, NULL);
+}
+
+/* ---------- downloads ---------- */
+static char *dl_dir, *dl_last;
+static GHashTable *dl_new;     /* files being created right now */
+static int dl_count;
+static guint dl_id;
+static guint32 dl_cookie;
+
+static gboolean is_partial(const char *n) {
+    return g_str_has_suffix(n, ".crdownload") || g_str_has_suffix(n, ".part") ||
+           g_str_has_suffix(n, ".partial") || g_str_has_suffix(n, ".opdownload");
+}
+
+static gboolean dl_flush(gpointer u) {
+    (void)u;
+    dl_id = 0;
+    int count = dl_count;
+    dl_count = 0;
+    g_autofree char *path = g_build_filename(dl_dir, dl_last, NULL);
+    GStatBuf st;
+    if (count == 1 && (g_stat(path, &st) || !S_ISREG(st.st_mode) || !st.st_size))
+        return G_SOURCE_REMOVE;
+    Alert *a = g_new0(Alert, 1);
+    a->kind = ALERT_FILE;
+    a->ms = 10000;
+    a->path = g_steal_pointer(&path);
+    if (count == 1) {
+        g_autofree char *size = g_format_size(st.st_size), *shown = g_filename_display_name(dl_last);
+        a->title = preview(shown);
+        a->detail = g_strdup_printf("Downloaded, %s", size);
+        a->btn[0] = "Folder";
+        a->btn[1] = "Open";
+    } else {
+        a->title = g_strdup_printf("%d new files", count);
+        a->detail = g_strdup("In your downloads folder");
+        a->btn[0] = "Dismiss";
+        a->btn[1] = "Folder";
+    }
+    alert_push(a);
+    return G_SOURCE_REMOVE;
+}
+
+static void dl_found(const char *name) {
+    g_free(dl_last);
+    dl_last = g_strdup(name);
+    dl_count++;
+    cancel(&dl_id);
+    dl_id = g_timeout_add(500, dl_flush, NULL); /* group bursts, like unzipping */
+}
+
+static gboolean on_inotify(int fd, GIOCondition c, gpointer u) {
+    (void)c; (void)u;
+    char buf[8192] __attribute__((aligned(__alignof__(struct inotify_event))));
+    ssize_t n = read(fd, buf, sizeof buf);
+    for (char *p = buf; n > 0 && p < buf + n;) {
+        struct inotify_event *e = (struct inotify_event *)p;
+        p += sizeof *e + e->len;
+        if (!e->len || e->mask & IN_ISDIR) continue;
+        /* Browsers rename a partial file when done; other tools write it in place.
+         * Plain moves, renames and edits are not downloads. */
+        if (e->mask & IN_MOVED_FROM) {
+            dl_cookie = is_partial(e->name) ? e->cookie : 0;
+            g_hash_table_remove(dl_new, e->name);
+        } else if (e->mask & IN_MOVED_TO) {
+            g_hash_table_remove(dl_new, e->name);
+            if (dl_cookie && e->cookie == dl_cookie && !is_partial(e->name)) dl_found(e->name);
+        } else if (e->name[0] == '.' || is_partial(e->name)) {
+            continue;
+        } else if (e->mask & IN_CREATE) {
+            if (g_hash_table_size(dl_new) > 256) g_hash_table_remove_all(dl_new);
+            g_hash_table_add(dl_new, g_strdup(e->name));
+        } else if (e->mask & IN_CLOSE_WRITE && g_hash_table_contains(dl_new, e->name)) {
+            g_autofree char *path = g_build_filename(dl_dir, e->name, NULL);
+            GStatBuf st;
+            if (g_stat(path, &st) || !st.st_size) continue; /* Firefox's empty placeholder */
+            g_hash_table_remove(dl_new, e->name);
+            dl_found(e->name);
+        }
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+static void downloads_init(void) {
+    const char *d = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
+    dl_dir = d ? g_strdup(d) : g_build_filename(g_get_home_dir(), "Downloads", NULL);
+    dl_new = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (fd < 0 || inotify_add_watch(fd, dl_dir, IN_CREATE | IN_CLOSE_WRITE | IN_MOVED_FROM |
+                                    IN_MOVED_TO | IN_ONLYDIR) < 0) {
+        g_warning("not watching downloads in %s", dl_dir);
+        if (fd >= 0) close(fd);
+        return;
+    }
+    g_unix_fd_add(fd, G_IO_IN, on_inotify, NULL);
+}
+
+static void show_in_folder(const char *path) {
+    g_autofree char *uri = g_filename_to_uri(path, NULL, NULL);
+    if (!bus || !uri) return;
+    const char *uris[] = {uri, NULL};
+    g_dbus_connection_call(bus, "org.freedesktop.FileManager1", "/org/freedesktop/FileManager1",
+                           "org.freedesktop.FileManager1", "ShowItems",
+                           g_variant_new("(^ass)", uris, ""), NULL, G_DBUS_CALL_FLAGS_NONE,
+                           -1, NULL, NULL, NULL);
+}
+
+/* ---------- resource hogs ---------- */
+typedef struct { int pid, ppid; char comm[32]; guint64 ticks, start, mem; } Proc;
+typedef struct { guint64 start, ticks; int looks; } Seen;
+
+static GHashTable *seen;       /* pid -> Seen, only while the machine is busy */
+static GHashTable *told;       /* "pid:start" already mentioned, and ignored names */
+static guint64 busy_before;
+static gint64 looked_at;
+static gboolean mem_told;
+static int hog_poll = HOG_POLL, low_mem = LOW_MEM;
+static const char *hog_only;   /* tests: never look at any other program */
+
+static gboolean read_proc(int pid, Proc *p) {
+    char path[64], buf[1024];
+    g_snprintf(path, sizeof path, "/proc/%d/stat", pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return FALSE;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return FALSE;
+    buf[n] = 0;
+    char *l = strchr(buf, '('), *r = strrchr(buf, ')');
+    if (!l || !r) return FALSE;
+    *r = 0;
+    unsigned long long ut, st, start, vsize;
+    long rss;
+    if (sscanf(r + 1, " %*c %d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu %*d %*d %*d %*d "
+               "%*d %*d %llu %llu %ld", &p->ppid, &ut, &st, &start, &vsize, &rss) != 6 || !vsize)
+        return FALSE; /* kernel threads have no memory of their own */
+    p->pid = pid;
+    p->ticks = ut + st;
+    p->start = start;
+    p->mem = rss;
+    g_strlcpy(p->comm, l + 1, sizeof p->comm);
+    return TRUE;
+}
+
+static gboolean same_process(int pid, guint64 start) {
+    Proc p;
+    return read_proc(pid, &p) && p.start == start;
+}
+
+static char *nice_name(const Proc *p) {
+    g_autofree char *exe = g_strdup_printf("/proc/%d/exe", p->pid);
+    g_autofree char *target = g_file_read_link(exe, NULL);
+    char *name = target ? g_path_get_basename(target) : g_strdup(p->comm);
+    char *gone = strstr(name, " (deleted)");
+    if (gone) *gone = 0;
+    if (g_str_has_prefix(name, "python") || !strcmp(name, "node")) { /* name the script instead */
+        g_autofree char *cl = g_strdup_printf("/proc/%d/cmdline", p->pid), *args = NULL;
+        gsize len;
+        if (g_file_get_contents(cl, &args, &len, NULL)) {
+            char *a1 = args + strlen(args) + 1;
+            if (a1 < args + len && *a1 && *a1 != '-') {
+                g_free(name);
+                name = g_path_get_basename(a1);
+            }
+        }
+    }
+    char *valid = g_utf8_make_valid(name, -1);
+    g_free(name);
+    return valid;
+}
+
+/* Only the user's own apps, and never the desktop itself. */
+static gboolean closable(const Proc *p) {
+    static const char *keep[] = {"gnome-shell", "gnome-session-b", "Xorg", "Xwayland", "systemd",
+                                 "dbus-daemon", "gdm-x-session", "pulseaudio", "pipewire",
+                                 "wireplumber", "hoverpill", NULL};
+    g_autofree char *dir = g_strdup_printf("/proc/%d", p->pid);
+    GStatBuf st;
+    return !g_strv_contains(keep, p->comm) && !g_stat(dir, &st) && st.st_uid == getuid();
+}
+
+static void hog_alert(const Proc *p, char *name, char *title, char *detail) { /* takes strings */
+    Alert *a = g_new0(Alert, 1);
+    a->kind = ALERT_HOG;
+    a->bad = TRUE;
+    a->ms = 20000;
+    a->pid = p->pid;
+    a->start = p->start;
+    a->name = name;
+    a->title = title;
+    a->detail = detail;
+    gboolean can = closable(p);
+    a->btn[0] = can ? "Ignore" : "Dismiss";
+    a->btn[1] = can ? "Close" : "Ignore";
+    alert_push(a);
+}
+
+static void check_cpu(GArray *procs, double secs) {
+    double hz = sysconf(_SC_CLK_TCK);
+    GHashTable *now = g_hash_table_new_full(NULL, NULL, NULL, g_free);
+    for (guint i = 0; i < procs->len; i++) {
+        Proc *p = &g_array_index(procs, Proc, i);
+        Seen *old = g_hash_table_lookup(seen, GINT_TO_POINTER(p->pid)), *s = g_new0(Seen, 1);
+        s->start = p->start;
+        s->ticks = p->ticks;
+        g_hash_table_insert(now, GINT_TO_POINTER(p->pid), s);
+        if (!old || old->start != p->start) continue;
+        double cores = (p->ticks - old->ticks) / hz / secs;
+        if (cores < HOG_CORES) continue;
+        s->looks = old->looks + 1;
+        if (s->looks != HOG_LOOKS) continue;
+        char *name = nice_name(p);
+        if (g_hash_table_contains(told, name) || /* ignored, or this process was mentioned */
+            !g_hash_table_add(told, g_strdup_printf("%d:%" G_GUINT64_FORMAT, p->pid, p->start))) {
+            g_free(name);
+            continue;
+        }
+        g_autofree char *took = duration(HOG_LOOKS * hog_poll);
+        hog_alert(p, name, g_strdup_printf("%s is working hard", name),
+                  g_strdup_printf("Using %.1f CPU cores for over %s", cores, took));
+    }
+    g_hash_table_unref(seen);
+    seen = now;
+}
+
+/* Finds the app using most memory, counting its same-named child processes. */
+static void check_memory(GArray *procs, int percent) {
+    long page = sysconf(_SC_PAGESIZE);
+    g_autoptr(GHashTable) by_pid = g_hash_table_new(NULL, NULL);
+    g_autofree guint64 *sum = g_new0(guint64, procs->len + 1);
+    for (guint i = 0; i < procs->len; i++) {
+        Proc *p = &g_array_index(procs, Proc, i);
+        g_hash_table_insert(by_pid, GINT_TO_POINTER(p->pid), p);
+        char path[64];
+        g_autofree char *statm = NULL;
+        unsigned long rss, shared;
+        g_snprintf(path, sizeof path, "/proc/%d/statm", p->pid);
+        if (g_file_get_contents(path, &statm, NULL, NULL) &&
+            sscanf(statm, "%*u %lu %lu", &rss, &shared) == 2)
+            p->mem = rss > shared ? rss - shared : 0;
+    }
+    int best = -1;
+    for (guint i = 0; i < procs->len; i++) {
+        Proc *p = &g_array_index(procs, Proc, i), *top = p, *up;
+        for (int hops = 0; hops < 64 && (up = g_hash_table_lookup(by_pid, GINT_TO_POINTER(top->ppid))) &&
+                           !strcmp(up->comm, top->comm); hops++) top = up;
+        int t = top - (Proc *)(void *)procs->data;
+        sum[t] += p->mem * page;
+        if (best < 0 || sum[t] > sum[best]) best = t;
+    }
+    if (best < 0) return;
+    Proc *p = &g_array_index(procs, Proc, best);
+    char *name = nice_name(p);
+    if (g_hash_table_contains(told, name)) { g_free(name); return; }
+    g_autofree char *size = g_format_size(sum[best]);
+    hog_alert(p, name, g_strdup_printf("Memory is low, %d%% left", percent),
+              g_strdup_printf("%s is using the most, %s", name, size));
+}
+
+static gboolean look(gpointer u) {
+    (void)u;
+    g_autofree char *stat = NULL, *mem = NULL;
+    unsigned long long us, ni, sy, irq, sirq, total = 0, avail = 0;
+    if (!g_file_get_contents("/proc/stat", &stat, NULL, NULL) ||
+        sscanf(stat, "cpu %llu %llu %llu %*u %*u %llu %llu", &us, &ni, &sy, &irq, &sirq) != 5 ||
+        !g_file_get_contents("/proc/meminfo", &mem, NULL, NULL)) return G_SOURCE_CONTINUE;
+    char *m = strstr(mem, "MemAvailable:");
+    sscanf(mem, "MemTotal: %llu", &total);
+    if (m) sscanf(m, "MemAvailable: %llu", &avail);
+
+    guint64 busy = us + ni + sy + irq + sirq;
+    gint64 t = g_get_monotonic_time();
+    double secs = (t - looked_at) / 1e6;
+    gboolean cpu = busy_before &&
+                   (busy - busy_before) / (double)sysconf(_SC_CLK_TCK) / secs >= HOG_CORES;
+    busy_before = busy;
+    looked_at = t;
+
+    int percent = total && m ? avail * 100 / total : 100;
+    gboolean low = percent < low_mem && !mem_told;
+    if (percent >= low_mem + 5) mem_told = FALSE;
+    if (!cpu) g_hash_table_remove_all(seen);
+    if (!cpu && !low) return G_SOURCE_CONTINUE; /* the usual case: two small reads */
+
+    g_autoptr(GArray) procs = g_array_new(FALSE, FALSE, sizeof(Proc));
+    GDir *d = g_dir_open("/proc", 0, NULL);
+    for (const char *n; d && (n = g_dir_read_name(d));) {
+        Proc p;
+        if (g_ascii_isdigit(*n) && read_proc(atoi(n), &p) &&
+            (!hog_only || !strcmp(hog_only, p.comm))) g_array_append_val(procs, p);
+    }
+    if (d) g_dir_close(d);
+    if (cpu) check_cpu(procs, secs);
+    if (low) { mem_told = TRUE; check_memory(procs, percent); }
+    return G_SOURCE_CONTINUE;
+}
+
+static void hogs_init(void) {
+    const char *e;
+    if ((e = g_getenv("HOVERPILL_TEST_POLL"))) hog_poll = MAX(1, atoi(e));
+    if ((e = g_getenv("HOVERPILL_TEST_LOW_MEM"))) low_mem = atoi(e);
+    hog_only = g_getenv("HOVERPILL_TEST_ONLY");
+    seen = g_hash_table_new_full(NULL, NULL, NULL, g_free);
+    told = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    g_timeout_add_seconds(hog_poll, look, NULL);
+}
+
+static void alert_button(int i) {
+    Alert *a = alert;
+    const char *b = a->btn[i];
+    if (!strcmp(b, "Open")) {
+        launch("xdg-open", a->path);
+    } else if (!strcmp(b, "Folder")) {
+        show_in_folder(a->path);
+    } else if (!strcmp(b, "Ignore")) {
+        g_hash_table_add(told, g_strdup(a->name)); /* until hoverpill restarts */
+    } else if (!strcmp(b, "Close")) {
+        if (!a->confirm) { a->confirm = TRUE; return; } /* unsaved work may be lost */
+        if (same_process(a->pid, a->start) && !kill(a->pid, SIGTERM))
+            show_toast(g_strdup_printf("Asked %s to close", a->name), 2000);
+    }
+    alert_dismiss();
 }
 
 /* ---------- media players (MPRIS) ---------- */
@@ -876,10 +1457,18 @@ static void serve_selection(XSelectionRequestEvent *r) {
 
 static void receive_selection(XSelectionEvent *e) {
     if (e->property == None) return;
+    gboolean paste = e->property == A_NOTE;
     Atom type; int fmt; unsigned long n, left; unsigned char *d = NULL;
-    if (XGetWindowProperty(dpy, win, A_PROP, 0, MAX_CLIP / 4, False, AnyPropertyType, &type,
+    if (XGetWindowProperty(dpy, win, e->property, 0, MAX_CLIP / 4, False, AnyPropertyType, &type,
                            &fmt, &n, &left, &d) != Success || !d) return;
-    if (e->target == A_TARGETS && type == XA_ATOM && fmt == 32) {
+    if (paste) {
+        XDeleteProperty(dpy, win, A_NOTE);
+        if (editing && type == A_UTF8 && fmt == 8 && g_utf8_validate((char *)d, n, NULL)) {
+            g_autofree char *p = g_strdup((char *)d);
+            note_append(g_strdelimit(p, "\n\r\t", ' '));
+            redraw();
+        }
+    } else if (e->target == A_TARGETS && type == XA_ATOM && fmt == 32) {
         gboolean text = FALSE, secret = FALSE;
         for (unsigned long i = 0; i < n; i++) {
             Atom a = ((Atom *)d)[i];
@@ -906,6 +1495,7 @@ static void receive_selection(XSelectionEvent *e) {
 static gboolean do_expand(gpointer u) {
     (void)u;
     hover_id = 0;
+    if (alert_on) return G_SOURCE_REMOVE;
     expanded = TRUE;
     tick(NULL);
     if (!tick_id) tick_id = g_timeout_add_seconds(1, tick, NULL);
@@ -918,13 +1508,120 @@ static gboolean do_collapse(gpointer u) {
     expanded = FALSE;
     cancel(&tick_id);
     retarget();
+    alert_next();
     return G_SOURCE_REMOVE;
 }
 static void hover(gboolean in) {
     inside = in;
     cancel(&hover_id);
-    if (in != expanded)
+    if (alert_on) alert_timer(); /* stays up while the mouse is on it */
+    else if (in != expanded && !editing)
         hover_id = g_timeout_add(in ? EXPAND_DELAY : COLLAPSE_DELAY, in ? do_expand : do_collapse, NULL);
+    redraw();
+}
+
+/* ---------- quick note ---------- */
+static void pointer_check(void) {
+    Window r, c; int rx, ry, wx, wy; unsigned m;
+    XQueryPointer(dpy, win, &r, &c, &rx, &ry, &wx, &wy, &m);
+    mouse_x = wx; mouse_y = wy;
+    double x, y, w, h;
+    visible_rect(&x, &y, &w, &h);
+    gboolean in = wx >= x && wx < x + w && wy >= y && wy < y + h;
+    if (in != inside || !in) hover(in);
+    redraw();
+}
+
+static void note_stop(void) { /* keeps the draft */
+    if (!editing) return;
+    editing = FALSE;
+    cancel(&note_id);
+    XUngrabKeyboard(dpy, CurrentTime);
+    XUngrabPointer(dpy, CurrentTime);
+    if (xic) XDestroyIC(xic);
+    if (xim) XCloseIM(xim);
+    xic = NULL; xim = NULL;
+    pointer_check();
+}
+static gboolean note_idle(gpointer u) {
+    (void)u;
+    note_id = 0;
+    note_stop();
+    return G_SOURCE_REMOVE;
+}
+/* A held keyboard would also stop the screen from locking, so never hold it long. */
+static void note_touch(void) {
+    cancel(&note_id);
+    note_id = g_timeout_add_seconds(NOTE_IDLE, note_idle, NULL);
+}
+
+static void note_start(Time t) {
+    if (editing) return;
+    /* The pill never takes window focus, so borrow the keyboard while typing. */
+    if (XGrabKeyboard(dpy, win, False, GrabModeAsync, GrabModeAsync, t) != GrabSuccess) {
+        show_toast(g_strdup("Can't type right now, try again"), 2000);
+        return;
+    }
+    XGrabPointer(dpy, win, True, ButtonPressMask | ButtonReleaseMask | PointerMotionMask |
+                 EnterWindowMask | LeaveWindowMask, GrabModeAsync, GrabModeAsync, None, None, t);
+    xim = XOpenIM(dpy, NULL, NULL, NULL);
+    if (xim) xic = XCreateIC(xim, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+                             XNClientWindow, win, XNFocusWindow, win, NULL);
+    if (xic) XSetICFocus(xic);
+    editing = TRUE;
+    note_touch();
+}
+
+static void note_append(const char *s) {
+    for (; *s; s = g_utf8_next_char(s)) {
+        gunichar c = g_utf8_get_char(s);
+        if (note->len + 6 > NOTE_MAX) return;
+        if (!g_unichar_iscntrl(c)) g_string_append_unichar(note, c);
+    }
+}
+
+static void note_save(void) {
+    g_strstrip(note->str);
+    note->len = strlen(note->str);
+    if (note->len) {
+        g_autofree char *path = notes_path();
+        g_autoptr(GDateTime) now = g_date_time_new_now_local();
+        g_autofree char *when = g_date_time_format(now, "%Y-%m-%d %H:%M");
+        int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        g_autofree char *line = g_strdup_printf("%s  %s\n", when, note->str);
+        gboolean ok = fd >= 0 && write(fd, line, strlen(line)) == (ssize_t)strlen(line);
+        if (fd >= 0 && close(fd)) ok = FALSE;
+        show_toast(g_strdup(ok ? "Note saved" : "Couldn't save the note"), 2000);
+        if (ok) g_string_truncate(note, 0); /* otherwise keep the draft */
+    }
+    note_stop();
+}
+
+static void note_key(XKeyEvent *e) {
+    char buf[128];
+    KeySym k = 0;
+    int n;
+    if (xic) {
+        Status st;
+        n = Xutf8LookupString(xic, e, buf, sizeof buf - 1, &k, &st);
+        if (st == XBufferOverflow || st == XLookupNone) return;
+        if (st == XLookupChars) k = 0;
+        if (st == XLookupKeySym) n = 0;
+    } else {
+        n = XLookupString(e, buf, sizeof buf - 1, &k, NULL);
+    }
+    buf[MAX(n, 0)] = 0;
+    note_touch();
+    if (k == XK_Return || k == XK_KP_Enter) note_save();
+    else if (k == XK_Escape) note_stop();
+    else if (k == XK_BackSpace) {
+        if (note->len) g_string_truncate(note, g_utf8_prev_char(note->str + note->len) - note->str);
+    } else if (e->state & ControlMask) {
+        if (k == XK_v) XConvertSelection(dpy, A_CLIPBOARD, A_UTF8, A_NOTE, win, e->time);
+        else if (k == XK_u) g_string_truncate(note, 0);
+    } else if (!(e->state & Mod1Mask) && g_utf8_validate(buf, -1, NULL)) {
+        note_append(buf);
+    }
     redraw();
 }
 
@@ -936,7 +1633,21 @@ static gboolean single_click(gpointer u) {
 }
 
 static void on_click(Hit h, Time t) {
+    if (editing && h.kind != HIT_NOTE) {
+        if (h.kind == HIT_NOTES) note_save();
+        else note_stop();
+        return;
+    }
     switch (h.kind) {
+    case HIT_NOTE: note_start(t); break;
+    case HIT_NOTES: {
+        g_autofree char *path = notes_path();
+        if (g_file_test(path, G_FILE_TEST_EXISTS)) launch("xdg-open", path);
+        else show_toast(g_strdup("No notes yet"), 1500);
+        break;
+    }
+    case HIT_ALERT: alert_dismiss(); break;
+    case HIT_BTN: alert_button(h.row); break;
     case HIT_CARD:
         if (click_id) { cancel(&click_id); player_call("Next"); }
         else click_id = g_timeout_add(DOUBLE_CLICK, single_click, NULL);
@@ -973,11 +1684,15 @@ static void check_fullscreen(void) {
     if (full == hidden) return;
     hidden = full;
     if (full) {
+        note_stop();
+        cancel(&alert_id);
         XUnmapWindow(dpy, win);
         if (expanded || hover_id) { inside = FALSE; cancel(&hover_id); do_collapse(NULL); }
     } else {
         XMapRaised(dpy, win);
         retarget();
+        alert_timer();
+        alert_next();
     }
 }
 
@@ -1019,7 +1734,9 @@ static void on_event(XEvent *e) {
         if (expanded || dragging) redraw();
         break;
     case ButtonPress:
-        if (e->xbutton.button == 1) {
+        if (editing && hit_test(e->xbutton.x, e->xbutton.y).kind == HIT_NONE) {
+            note_stop();
+        } else if (e->xbutton.button == 1) {
             pressed = TRUE;
             dragging = FALSE;
             press_rx = e->xbutton.x_root; press_ry = e->xbutton.y_root;
@@ -1043,17 +1760,9 @@ static void on_event(XEvent *e) {
         } else {
             on_click(hit_test(e->xbutton.x, e->xbutton.y), e->xbutton.time);
         }
-        { /* the pointer may have ended up outside while the button was down */
-            Window r, c; int rx, ry, wx, wy; unsigned m;
-            XQueryPointer(dpy, win, &r, &c, &rx, &ry, &wx, &wy, &m);
-            mouse_x = wx; mouse_y = wy;
-            double x, y, w, h;
-            visible_rect(&x, &y, &w, &h);
-            gboolean in = wx >= x && wx < x + w && wy >= y && wy < y + h;
-            if (in != inside || !in) hover(in);
-            redraw();
-        }
+        pointer_check(); /* it may have ended up outside while the button was down */
         break;
+    case KeyPress: if (editing) note_key(&e->xkey); break;
     case SelectionRequest: serve_selection(&e->xselectionrequest); break;
     case SelectionNotify: receive_selection(&e->xselection); break;
     case SelectionClear: g_clear_pointer(&owned_text, g_free); break;
@@ -1074,6 +1783,7 @@ static gboolean x_dispatch(GSource *s, GSourceFunc f, gpointer u) {
     while (XPending(dpy)) {
         XEvent e;
         XNextEvent(dpy, &e);
+        if (XFilterEvent(&e, None)) continue; /* dead keys and compose */
         on_event(&e);
     }
     return G_SOURCE_CONTINUE;
@@ -1101,6 +1811,7 @@ static void x_init(void) {
 #define ATOM(n) XInternAtom(dpy, n, False)
     A_CLIPBOARD = ATOM("CLIPBOARD"); A_TARGETS = ATOM("TARGETS"); A_UTF8 = ATOM("UTF8_STRING");
     A_TEXT_UTF8 = ATOM("text/plain;charset=utf-8"); A_PROP = ATOM("HOVERPILL_SEL");
+    A_NOTE = ATOM("HOVERPILL_NOTE");
     A_PWHINT = ATOM("x-kde-passwordManagerHint"); A_ACTIVE = ATOM("_NET_ACTIVE_WINDOW");
     A_STATE = ATOM("_NET_WM_STATE"); A_FULLSCREEN = ATOM("_NET_WM_STATE_FULLSCREEN");
     A_WORKAREA = ATOM("_NET_WORKAREA");
@@ -1113,7 +1824,7 @@ static void x_init(void) {
         .colormap = XCreateColormap(dpy, root, vi.visual, AllocNone),
         .cursor = XCreateFontCursor(dpy, XC_left_ptr),
         .event_mask = ExposureMask | EnterWindowMask | LeaveWindowMask | PointerMotionMask |
-                      ButtonPressMask | ButtonReleaseMask};
+                      ButtonPressMask | ButtonReleaseMask | KeyPressMask};
     win = XCreateWindow(dpy, root, 0, 0, PANEL_W, WIN_H, 0, 32, InputOutput, vi.visual,
                         CWOverrideRedirect | CWBackPixel | CWBorderPixel | CWColormap |
                             CWCursor | CWEventMask, &a);
@@ -1133,11 +1844,15 @@ static void x_init(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 5 && !strcmp(argv[1], "--done")) return send_done(argv + 2);
     if (argc > 1) {
         gboolean v = !strcmp(argv[1], "--version");
         g_print(v ? "hoverpill " VERSION "\n" : "usage: hoverpill [--version]\n");
         return !v;
     }
+    setlocale(LC_CTYPE, "");
+    XSetLocaleModifiers("@im=none"); /* built-in compose only, no input method server */
+    child_env = g_get_environ();
     /* keep GLib from loading desktop modules we never use */
     g_setenv("GIO_USE_VFS", "local", TRUE);
     g_setenv("GIO_MODULE_DIR", "/nonexistent", TRUE);
@@ -1146,6 +1861,7 @@ int main(int argc, char **argv) {
 
     hist = g_ptr_array_new_with_free_func(g_free);
     pins = g_ptr_array_new_with_free_func(g_free);
+    note = g_string_new(NULL);
     pins_load();
     x_init();
     load_position();
@@ -1154,6 +1870,9 @@ int main(int argc, char **argv) {
     XMapRaised(dpy, win);
     check_fullscreen();
     players_init();
+    commands_init();
+    downloads_init();
+    hogs_init();
     retarget();
     malloc_trim(0);
     g_main_loop_run(g_main_loop_new(NULL, FALSE));
