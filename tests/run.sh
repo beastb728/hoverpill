@@ -294,6 +294,14 @@ ok "break ends with a pop-up"         '[ $(height) -gt 70 ]'
 click 490 75; away 5
 ok "stop ends the cycle"              '[ $(height) -lt 60 ]'
 stop; unset HOVERPILL_TEST_FOCUS
+for m in 40 60 90; do # real lengths: long ones once overflowed and ended at once
+    sed -i "s/^focus=.*/focus=$m/" "$SET"; start_at 450 8; sleep 3.5
+    at 450 20; sleep 1; click 558 22; sleep 2.6; shot 44-focus-$m
+    read -r left < <(convert "$OUT/44-focus-$m.png" -crop 180x18+362+13 +repage -resize 400% -negate - | tesseract stdin stdout --psm 7 2>/dev/null)
+    away 2
+    ok "a $m minute timer starts at $m minutes ($left)" '[ $(height) -lt 60 ] && case "$left" in $((m - 1)):5*) true;; *) false;; esac'
+    stop
+done
 
 # --- guess the song, birthdays
 sed -i 's/^guess=.*/guess=1/' "$SET"; start_at 450 8; sleep 0.5; shot 39-guess

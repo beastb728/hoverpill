@@ -2216,16 +2216,21 @@ static void focus_start(int what) {
     const char *test = g_getenv("HOVERPILL_TEST_FOCUS"); /* seconds */
     int secs = test ? atoi(test) : what == F_WORK ? opt[S_FOCUS] * 60 : opt[S_FOCUS] >= 50 ? 600 : 300;
     phase = what;
-    focus_len = MAX(1, secs) * G_USEC_PER_SEC;
+    focus_len = (gint64)MAX(1, secs) * G_USEC_PER_SEC; /* 36 minutes overflows an int */
     focus_end = g_get_monotonic_time() + focus_len;
     cancel(&focus_id);
     focus_tick(NULL);
 }
 
 static void focus_toggle(void) {
-    if (!phase) { focus_start(F_WORK); return; }
+    if (!phase) {
+        focus_start(F_WORK);
+        show_toast(g_strdup_printf("Focusing for %d minutes", opt[S_FOCUS]), 2500);
+        return;
+    }
     cancel(&focus_id);
     phase = F_OFF;
+    show_toast(g_strdup("Focus stopped"), 1500);
 }
 
 /* ---------- guess the song ---------- */
