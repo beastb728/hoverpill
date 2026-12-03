@@ -150,8 +150,19 @@ seen() { import -window root -crop 160x22+354+26 +repage -resize 400% -negate pn
 player Previous; at 450 20; sleep 1; a=$(seen); click 380 110; xdotool type --delay 25 'some artist'; key Return; sleep 0.3; b=$(seen)
 ok "the title is hidden, and the artist is not the answer" '[[ $a == *Guess* && $b == *Guess* ]]'
 xdotool type --delay 25 'blue harbor'; key Return; sleep 0.3; xdotool type --delay 25 'Blue Harbour'; key Return; sleep 0.5; shot 73-guessed; b=$(seen)
-ok "the song alone is ($b)"           '[[ $b == *Artist* ]]'
-away; stop; : > "$SET"; player Next; player Next
+ok "the song alone is ($b)"           '[[ $b == *Some* ]]'
+away; sleep 4
+# the player is on track 4 of 5; BrowserNext goes to 5, then round to 1
+player BrowserNext; at 450 20; sleep 0.9; a=$(seen); sleep 1.5; b=$(seen)
+ok "a browser's song change hides the title at once" '[[ $a == *Guess* && $b == *Guess* ]]'
+sleep 11; a=$(seen); player PlayPause; sleep 0.4; player PlayPause; sleep 0.4; b=$(seen)
+ok "it is shown after the time ($a), and not asked again" '[[ $a == *Paper* && $b == *Paper* ]]'
+away; stop; echo guess=0 > "$SET"; start_at 450 8; sleep 4
+at 450 20; sleep 1; a=$(seen); click 580 22; click 400 $((168 + 2 * 28)); b=$(seen); shot 74-just-on
+ok "switching it on starts with this song" '[[ $a == *Paper* && $b == *Guess* ]]'
+click 400 $((168 + 2 * 28)); b=$(seen)
+ok "switching it off shows the title" '[[ $b == *Paper* ]]'
+click 594 141; away; stop; : > "$SET"; player Next
 
 # --- tickling and colours
 start_at 450 8; sleep 3.5; at 532 21; sleep 1

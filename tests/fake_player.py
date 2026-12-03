@@ -55,6 +55,22 @@ class Fake(dbus.service.Object):
         self.changed("Next")
 
     @dbus.service.method(PLAYER)
+    def BrowserNext(self):
+        """Changes song the way Brave does: paused, new title, new artist, playing."""
+        old = TRACKS[self.i]
+        self.i = (self.i + 1) % len(TRACKS)
+        new = TRACKS[self.i]
+
+        def send(status, track):
+            self.playing = status
+            TRACKS[self.i] = track
+            self.changed("piece")
+            TRACKS[self.i] = new
+        steps = [(False, old), (False, (new[0], old[1])), (False, new), (True, new)]
+        for n, step in enumerate(steps):
+            GLib.timeout_add(1 + n * 400, lambda step=step: send(*step))
+
+    @dbus.service.method(PLAYER)
     def Previous(self):
         self.i = (self.i - 1) % len(TRACKS)
         self.changed("Previous")

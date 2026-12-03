@@ -244,6 +244,7 @@ static guint focus_id;
 
 static gboolean guessing, note_is_guess;
 static int guess_left, streak;
+static char *guess_title;      /* the song being guessed, or guessed last: never asked twice */
 static guint guess_id;
 static char *stash;            /* a note draft, put aside while guessing */
 static gint64 party_until;
@@ -2500,7 +2501,8 @@ static void guard_check(void) {
 /* ---------- guess the song ---------- */
 static gboolean guess_tick(gpointer u) {
     (void)u;
-    if (editing && note_is_guess) return G_SOURCE_CONTINUE; /* no rush while typing */
+    /* no rush while typing, and you can't guess what isn't playing */
+    if ((editing && note_is_guess) || !cur || !cur->playing) return G_SOURCE_CONTINUE;
     redraw();
     if (--guess_left > 0) return G_SOURCE_CONTINUE;
     guess_id = 0;
@@ -2509,6 +2511,9 @@ static gboolean guess_tick(gpointer u) {
 }
 
 static void guess_start(void) {
+    if (!cur) return;
+    g_free(guess_title);
+    guess_title = g_strdup(cur->title);
     guessing = TRUE;
     guess_left = GUESS_TIME;
     cancel(&guess_id);
@@ -2694,14 +2699,22 @@ static void choose_player(void) {
     cur = best;
     load_art(cur ? cur->art : NULL);
     g_autofree char *track = cur ? g_strconcat(cur->title, "\n", cur->artist, NULL) : NULL;
+    /* Browsers change the song in pieces: paused, the new title, then the artist, then playing.
+     * So a title is hidden the moment it changes, but only announced once it plays. */
+    static char *announced;
     if (g_strcmp0(track, shown_track)) {
+        gboolean first = !shown_track;
         position = 0;
         g_free(shown_track);
-        shown_track = g_steal_pointer(&track);
-        if (cur && cur->playing) bob_start();
-        guess_stop();
-        if (cur && cur->playing && opt[S_GUESS]) guess_start();
-        else if (cur && cur->playing && !expanded)
+        shown_track = g_strdup(track);
+        if (!cur) guess_stop();
+        else if (opt[S_GUESS] && (cur->playing || !first) && g_strcmp0(cur->title, guess_title)) guess_start();
+    }
+    if (cur && cur->playing && g_strcmp0(track, announced)) {
+        g_free(announced);
+        announced = g_strdup(track);
+        bob_start();
+        if (!guessing && !expanded)
             show_toast(cur->artist && *cur->artist
                            ? g_strdup_printf("%s  ·  %s", cur->brief, cur->artist)
                            : g_strdup(cur->brief), 3500);
@@ -3996,7 +4009,8 @@ static void size_apply(void) {
 static void setting_click(int i) {
     opt[i] = (opt[i] + 1) % spec[i].values;
     if (i == S_FUN) fun_set(opt[i]);
-    if (i == S_GUESS && guessing) guess_stop();
+    if (i == S_GUESS && opt[i]) { guess_start(); redraw(); } /* starting with this song */
+    if (i == S_GUESS && !opt[i]) { guess_stop(); g_clear_pointer(&guess_title, g_free); }
     if (i == S_CLIP && !opt[i]) g_ptr_array_set_size(hist, 0);
     if (i == S_DOWNLOADS) downloads_watch(opt[i]);
     if (i == S_HOGS) hogs_watch(opt[i]);

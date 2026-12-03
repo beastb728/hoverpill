@@ -27,6 +27,8 @@ chmod +x "$OUT/bin/pactl"; export PATH=$OUT/bin:$PATH; : > "$OUT/pactl.log"
 DISPLAY=${HOST_DISPLAY:-:0} Xephyr :76 -screen 920x720 -ac -no-host-grab >/dev/null 2>&1 &
 sleep 1.5
 for d in mouse keyboard; do DISPLAY=:76 xinput disable "Xephyr virtual $d"; done
+# Minimised, so your mouse can't cross it either. It keeps working out of sight.
+DISPLAY=${HOST_DISPLAY:-:0} xdotool search --name 'Xephyr on :76' windowminimize 2>/dev/null
 DISPLAY=:76 Xephyr :77 -screen 900x700 -ac -noreset -no-host-grab >/dev/null 2>&1 &
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 sleep 1.5
