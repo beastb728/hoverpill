@@ -52,6 +52,10 @@
 #define DOUBLE_CLICK 250
 #define DRAG_SLOP 6
 
+#define MAX_ROWS (MAX_HIST + MAX_PINS)
+#define SLIDER_X 136
+#define SLIDER_W 144
+
 #define BTN_W 72
 #define BTN_H 26
 #define BTN_Y 54
@@ -134,10 +138,26 @@ static guint note_id;
 static XIM xim;
 static XIC xic;
 
+enum { TAB_CLIP, TAB_SOUND, TAB_PORTS };
+static const struct { const char *label; int x; } tabs[] = {
+    {"Clipboard", PAD}, {"Sound", PAD + 68}, {"Ports", PAD + 118}};
+static int tab;
+
+typedef struct { char *name; GArray *ids; int vol; gboolean muted; } App; /* one per app */
+static GPtrArray *apps;
+static int sliding = -1;       /* row whose slider is held */
+static guint app_vol_id, app_gen;
+static char *app_dirty;        /* name of the app whose volume needs sending */
+
+typedef struct { int port, pid; guint64 start; char *name, *where; } Port; /* pid 0: a service */
+static GPtrArray *ports;
+static int stop_pid;           /* asked "Sure?" about this one */
+
 static char **child_env;       /* our environment before we trimmed it */
 
 enum { HIT_NONE, HIT_CARD, HIT_PREV, HIT_PLAY, HIT_NEXT, HIT_PAUSE, HIT_CLEAR,
-       HIT_ROW, HIT_PIN, HIT_NOTE, HIT_NOTES, HIT_ALERT, HIT_BTN };
+       HIT_ROW, HIT_PIN, HIT_NOTE, HIT_NOTES, HIT_ALERT, HIT_BTN,
+       HIT_TAB, HIT_APP, HIT_SLIDER, HIT_PORT, HIT_STOP };
 typedef struct { int kind, row; } Hit;
 
 static void retarget(void);
@@ -197,7 +217,10 @@ static const char *row_text(int i) {
     return i < (int)pins->len ? pins->pdata[i] : hist->pdata[i - pins->len];
 }
 static int alert_h(void) { return alert->btn[0] ? 92 : 60; }
-static int panel_h(void) { return LIST_Y + MAX(rows(), 1) * ROW_H + PAD - 4; }
+static int list_rows(void) {
+    return tab == TAB_SOUND ? (int)apps->len : tab == TAB_PORTS ? (int)ports->len : rows();
+}
+static int panel_h(void) { return LIST_Y + MAX(list_rows(), 1) * ROW_H + PAD - 4; }
 
 /* ---------- text ---------- */
 static PangoLayout *make_layout(cairo_t *cr, const char *text, const char *font, int width) {
@@ -336,11 +359,20 @@ static Hit hit_test(int wx, int wy) {
     }
     if (y < HEAD_Y) return (Hit){x >= PANEL_W - PAD - 44 ? HIT_NOTES : HIT_NOTE, 0};
     if (y < LIST_Y) {
-        if (x >= PANEL_W - PAD - 40) return (Hit){HIT_CLEAR, 0};
-        if (x >= PANEL_W - PAD - 100) return (Hit){HIT_PAUSE, 0};
+        if (x < tabs[1].x - 8) return (Hit){HIT_TAB, TAB_CLIP};
+        if (x < tabs[2].x - 8) return (Hit){HIT_TAB, TAB_SOUND};
+        if (x < tabs[2].x + 40) return (Hit){HIT_TAB, TAB_PORTS};
+        if (tab == TAB_CLIP && x >= PANEL_W - PAD - 40) return (Hit){HIT_CLEAR, 0};
+        if (tab == TAB_CLIP && x >= PANEL_W - PAD - 100) return (Hit){HIT_PAUSE, 0};
         return (Hit){HIT_NONE, 0};
     }
     int i = (y - LIST_Y) / ROW_H;
+    if (i >= list_rows()) return (Hit){HIT_NONE, 0};
+    if (tab == TAB_SOUND) return (Hit){x >= SLIDER_X - 8 ? HIT_SLIDER : HIT_APP, i};
+    if (tab == TAB_PORTS) {
+        Port *p = ports->pdata[i];
+        return (Hit){p->pid && x >= PANEL_W - 56 ? HIT_STOP : HIT_PORT, i};
+    }
     if (i < rows()) return (Hit){x >= PANEL_W - 40 ? HIT_PIN : HIT_ROW, i};
     return (Hit){HIT_NONE, 0};
 }
@@ -425,6 +457,62 @@ static void draw_pin(cairo_t *cr, double cx, double cy, gboolean pinned, double 
     if (pinned) cairo_fill(cr); else cairo_stroke(cr);
 }
 
+static void row_highlight(cairo_t *cr, int i) {
+    rrect(cr, 6, LIST_Y + i * ROW_H, PANEL_W - 12, ROW_H, 8);
+    cairo_set_source_rgba(cr, 1, 1, 1, 0.1);
+    cairo_fill(cr);
+}
+
+static void draw_apps(cairo_t *cr, Hit hot) {
+    if (!apps->len)
+        text_at(cr, "No apps are playing sound", F_PILL, PAD, LIST_Y + ROW_H / 2, 0, 0.5);
+    for (int i = 0; i < (int)apps->len; i++) {
+        App *a = apps->pdata[i];
+        double cy = LIST_Y + i * ROW_H + ROW_H / 2, f = CLAMP(a->vol, 0, 100) / 100.0;
+        gboolean on = sliding == i ||
+                      (sliding < 0 && (hot.kind == HIT_APP || hot.kind == HIT_SLIDER) && hot.row == i);
+        double alpha = a->muted ? 0.4 : 0.95;
+        if (on) row_highlight(cr, i);
+        text_at(cr, a->name, F_PILL, PAD, cy, SLIDER_X - PAD - 14, alpha);
+        rrect(cr, SLIDER_X, cy - 2, SLIDER_W, 4, 2);
+        cairo_set_source_rgba(cr, 1, 1, 1, 0.16);
+        cairo_fill(cr);
+        cairo_set_source_rgba(cr, accent[0], accent[1], accent[2], alpha);
+        if (f > 0) { rrect(cr, SLIDER_X, cy - 2, SLIDER_W * f, 4, 2); cairo_fill(cr); }
+        cairo_arc(cr, SLIDER_X + SLIDER_W * f, cy, on ? 6 : 4.5, 0, 2 * G_PI);
+        cairo_fill(cr);
+        g_autofree char *pct = a->muted ? g_strdup("Muted") : g_strdup_printf("%d%%", a->vol);
+        text_at(cr, pct, F_SMALL, PANEL_W - PAD - text_width(pct, F_SMALL), cy, 0, 0.7);
+    }
+}
+
+static void draw_ports(cairo_t *cr, Hit hot) {
+    if (!ports->len)
+        text_at(cr, "No local servers running", F_PILL, PAD, LIST_Y + ROW_H / 2, 0, 0.5);
+    for (int i = 0; i < (int)ports->len; i++) {
+        Port *p = ports->pdata[i];
+        double cy = LIST_Y + i * ROW_H + ROW_H / 2;
+        gboolean on = (hot.kind == HIT_PORT || hot.kind == HIT_STOP) && hot.row == i;
+        gboolean sure = p->pid && stop_pid == p->pid;
+        if (on) row_highlight(cr, i);
+        g_autofree char *num = g_strdup_printf("%d", p->port);
+        text_at(cr, num, F_PILL, PAD, cy, 0, 1);
+        int right = PANEL_W - PAD - (p->pid && (on || sure) ? 46 : 0), x = PAD + 50;
+        int nw = MIN(text_width(p->name, F_PILL) + 2, 120);
+        text_at(cr, p->name, F_PILL, x, cy, nw, 0.9);
+        const char *where = on && hot.kind == HIT_PORT ? (p->pid ? "open in browser" : "copy address")
+                                                       : p->where;
+        text_at(cr, where, F_SMALL, x + nw + 10, cy, right - x - nw - 10, 0.55);
+        if (!p->pid || !(on || sure)) continue;
+        rrect(cr, PANEL_W - 54, cy - 10, 42, 20, 6);
+        if (sure) cairo_set_source_rgba(cr, 0.8, 0.25, 0.25, 1);
+        else cairo_set_source_rgba(cr, 1, 1, 1, hot.kind == HIT_STOP ? 0.26 : 0.12);
+        cairo_fill(cr);
+        const char *label = sure ? "Sure?" : "Stop";
+        text_at(cr, label, F_SMALL, PANEL_W - 33 - text_width(label, F_SMALL) / 2.0, cy, 0, 1);
+    }
+}
+
 static void draw_panel(cairo_t *cr, Hit hot) {
     draw_art(cr, PAD, PAD, ART, 8);
     double tx = PAD + ART + 12;
@@ -473,10 +561,22 @@ static void draw_panel(cairo_t *cr, Hit hot) {
     text_at(cr, editing ? "Save" : "Notes", F_SMALL, PANEL_W - PAD - 40, NOTE_Y + 14, 0,
             hot.kind == HIT_NOTES ? 1 : 0.6);
 
-    text_at(cr, toast ? toast : clip_paused ? "Clipboard (paused)" : "Clipboard",
-            F_SMALL, PAD, HEAD_Y + 13, 180, 0.6);
+    if (toast) {
+        text_at(cr, toast, F_SMALL, PAD, HEAD_Y + 13, tab == TAB_CLIP ? 200 : 300, 0.8);
+    } else {
+        for (int i = 0; i < (int)G_N_ELEMENTS(tabs); i++) {
+            gboolean on = hot.kind == HIT_TAB && hot.row == i;
+            text_at(cr, tabs[i].label, F_SMALL, tabs[i].x, HEAD_Y + 13, 0, i == tab || on ? 1 : 0.5);
+            if (i != tab) continue;
+            cairo_set_source_rgb(cr, accent[0], accent[1], accent[2]);
+            cairo_rectangle(cr, tabs[i].x, HEAD_Y + 22, text_width(tabs[i].label, F_SMALL), 1.5);
+            cairo_fill(cr);
+        }
+    }
+    if (tab == TAB_SOUND) { draw_apps(cr, hot); return; }
+    if (tab == TAB_PORTS) { draw_ports(cr, hot); return; }
     text_at(cr, clip_paused ? "Resume" : "Pause", F_SMALL, PANEL_W - PAD - 88, HEAD_Y + 13, 0,
-            hot.kind == HIT_PAUSE ? 1 : 0.6);
+            hot.kind == HIT_PAUSE || clip_paused ? 1 : 0.6);
     text_at(cr, "Clear", F_SMALL, PANEL_W - PAD - 32, HEAD_Y + 13, 0, hot.kind == HIT_CLEAR ? 1 : 0.6);
 
     if (!rows())
@@ -485,11 +585,7 @@ static void draw_panel(cairo_t *cr, Hit hot) {
         double y = LIST_Y + i * ROW_H;
         gboolean on = (hot.kind == HIT_ROW || hot.kind == HIT_PIN) && hot.row == i;
         gboolean pinned = i < (int)pins->len;
-        if (on) {
-            rrect(cr, 6, y, PANEL_W - 12, ROW_H, 8);
-            cairo_set_source_rgba(cr, 1, 1, 1, 0.1);
-            cairo_fill(cr);
-        }
+        if (on) row_highlight(cr, i);
         g_autofree char *p = preview(row_text(i));
         text_at(cr, p, F_PILL, PAD, y + ROW_H / 2, PANEL_W - PAD - 44, 0.95);
         if (pinned || on)
@@ -931,6 +1027,7 @@ static char *nice_name(const Proc *p) {
         gsize len;
         if (g_file_get_contents(cl, &args, &len, NULL)) {
             char *a1 = args + strlen(args) + 1;
+            if (a1 < args + len && !strcmp(a1, "-m")) a1 += 3; /* python -m http.server */
             if (a1 < args + len && *a1 && *a1 != '-') {
                 g_free(name);
                 name = g_path_get_basename(a1);
@@ -1095,6 +1192,235 @@ static void alert_button(int i) {
     alert_dismiss();
 }
 
+/* ---------- app volume ---------- */
+static void app_free(gpointer p) {
+    App *a = p;
+    g_free(a->name);
+    g_array_unref(a->ids);
+    g_free(a);
+}
+
+/* Reads `pactl list sink-inputs`: one block per stream, merged here per app. */
+static GPtrArray *parse_apps(const char *text) {
+    GPtrArray *out = g_ptr_array_new_with_free_func(app_free);
+    g_auto(GStrv) lines = g_strsplit(text, "\n", -1);
+    guint id = 0;
+    int vol = 0;
+    gboolean muted = FALSE, open = FALSE;
+    for (int i = 0; lines[i]; i++) {
+        char *l = g_strstrip(lines[i]), *pct;
+        if (sscanf(l, "Sink Input #%u", &id) == 1) { open = TRUE; vol = 0; muted = FALSE; }
+        else if (g_str_has_prefix(l, "Mute:")) muted = strstr(l, "yes") != NULL;
+        else if (g_str_has_prefix(l, "Volume:") && (pct = strchr(l, '%'))) {
+            while (pct > l && g_ascii_isdigit(pct[-1])) pct--;
+            vol = atoi(pct);
+        } else if (open && g_str_has_prefix(l, "application.name = \"")) {
+            open = FALSE;
+            char *v = l + strlen("application.name = \""), *end = strrchr(v, '"');
+            if (end) *end = 0;
+            g_autofree char *valid = g_utf8_make_valid(v, -1), *name = preview(valid);
+            App *a = NULL;
+            for (guint j = 0; j < out->len && !a; j++)
+                if (!strcmp(((App *)out->pdata[j])->name, name)) a = out->pdata[j];
+            if (!a) {
+                if (out->len == MAX_ROWS) continue;
+                a = g_new0(App, 1);
+                a->name = g_steal_pointer(&name);
+                a->ids = g_array_new(FALSE, FALSE, sizeof(guint));
+                a->vol = vol;
+                a->muted = muted;
+                g_ptr_array_add(out, a);
+            }
+            g_array_append_val(a->ids, id);
+        }
+    }
+    return out;
+}
+
+static void got_apps(GObject *src, GAsyncResult *res, gpointer gen) {
+    g_autofree char *out = NULL;
+    if (!g_subprocess_communicate_utf8_finish(G_SUBPROCESS(src), res, &out, NULL, NULL) || !out ||
+        sliding >= 0 || app_vol_id || GPOINTER_TO_UINT(gen) != app_gen)
+        return; /* older than a change made here */
+    GPtrArray *fresh = parse_apps(out);
+    g_ptr_array_unref(apps);
+    apps = fresh;
+    if (tab == TAB_SOUND) { retarget(); redraw(); }
+}
+
+static void apps_refresh(void) {
+    if (sliding >= 0) return;
+    g_autoptr(GSubprocessLauncher) l = g_subprocess_launcher_new(
+        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE);
+    g_subprocess_launcher_setenv(l, "LC_ALL", "C", TRUE); /* we read its English output */
+    g_autoptr(GSubprocess) sp =
+        g_subprocess_launcher_spawn(l, NULL, "pactl", "list", "sink-inputs", NULL);
+    if (sp) g_subprocess_communicate_utf8_async(sp, NULL, NULL, got_apps, GUINT_TO_POINTER(app_gen));
+}
+
+static void app_send(App *a, const char *cmd, const char *value) {
+    app_gen++;
+    for (guint i = 0; i < a->ids->len; i++) {
+        g_autofree char *id = g_strdup_printf("%u", g_array_index(a->ids, guint, i));
+        char *argv[] = {"pactl", (char *)cmd, id, (char *)value, NULL};
+        g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL, NULL,
+                      NULL, NULL, NULL);
+    }
+}
+
+static gboolean app_flush(gpointer u) {
+    (void)u;
+    app_vol_id = 0;
+    for (guint i = 0; i < apps->len; i++) {
+        App *a = apps->pdata[i];
+        if (g_strcmp0(a->name, app_dirty)) continue;
+        g_autofree char *v = g_strdup_printf("%d%%", a->vol);
+        app_send(a, "set-sink-input-volume", v);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static void app_volume(int row, int vol) {
+    App *a = apps->pdata[row];
+    vol = CLAMP(vol, 0, 100);
+    if (vol == a->vol) return;
+    a->vol = vol;
+    if (app_vol_id && g_strcmp0(app_dirty, a->name)) { cancel(&app_vol_id); app_flush(NULL); }
+    g_free(app_dirty);
+    app_dirty = g_strdup(a->name);
+    if (!app_vol_id) app_vol_id = g_timeout_add(50, app_flush, NULL);
+    redraw();
+}
+
+static void slide_to(int wx) {
+    double x, y, w, h;
+    visible_rect(&x, &y, &w, &h);
+    app_volume(sliding, round((wx - x - SLIDER_X) * 100 / SLIDER_W));
+}
+
+static void app_mute(int row) {
+    App *a = apps->pdata[row];
+    a->muted = !a->muted;
+    app_send(a, "set-sink-input-mute", a->muted ? "1" : "0");
+}
+
+/* ---------- local servers ---------- */
+static void port_free(gpointer p) {
+    Port *q = p;
+    g_free(q->name);
+    g_free(q->where);
+    g_free(q);
+}
+
+static int port_order(gconstpointer a, gconstpointer b) {
+    const Port *p = *(Port *const *)a, *q = *(Port *const *)b;
+    if (!p->pid != !q->pid) return !p->pid - !q->pid; /* your own first */
+    return p->port - q->port;
+}
+
+static const char *service_name(int port) {
+    static const struct { int port; const char *name; } known[] = {
+        {80, "Web server"}, {443, "Web server"}, {3306, "MySQL"}, {5432, "PostgreSQL"},
+        {5672, "RabbitMQ"}, {6379, "Redis"}, {9200, "Elasticsearch"}, {11211, "Memcached"},
+        {11434, "Ollama"}, {27017, "MongoDB"}};
+    for (guint i = 0; i < G_N_ELEMENTS(known); i++)
+        if (known[i].port == port) return known[i].name;
+    return port >= 1024 ? "Service" : NULL; /* ssh, printing, DNS: not interesting */
+}
+
+static void ports_refresh(void) {
+    int low = 32768; /* ports from here up are handed out at random, for apps' private use */
+    g_autofree char *range = NULL;
+    if (g_file_get_contents("/proc/sys/net/ipv4/ip_local_port_range", &range, NULL, NULL))
+        sscanf(range, "%d", &low);
+
+    g_autoptr(GHashTable) mine = g_hash_table_new(NULL, NULL); /* socket inode -> port */
+    g_autoptr(GHashTable) listed = g_hash_table_new(NULL, NULL);
+    GPtrArray *out = g_ptr_array_new_with_free_func(port_free);
+    const char *tables[] = {"/proc/net/tcp", "/proc/net/tcp6"};
+    g_autoptr(GHashTable) others = g_hash_table_new(NULL, NULL);
+    for (int t = 0; t < 2; t++) {
+        g_autofree char *text = NULL;
+        if (!g_file_get_contents(tables[t], &text, NULL, NULL)) continue;
+        for (char *l = strchr(text, '\n'); l; l = strchr(l + 1, '\n')) {
+            unsigned port, state, uid;
+            unsigned long inode;
+            if (sscanf(l + 1, " %*d: %*[0-9A-Fa-f]:%x %*s %x %*s %*s %*s %u %*d %lu", &port, &state,
+                       &uid, &inode) != 4 || state != 0x0A || (int)port >= low) continue;
+            if (uid == getuid()) g_hash_table_insert(mine, GSIZE_TO_POINTER(inode), GINT_TO_POINTER(port));
+            else g_hash_table_add(others, GINT_TO_POINTER(port));
+        }
+    }
+
+    GDir *d = g_hash_table_size(mine) ? g_dir_open("/proc", 0, NULL) : NULL;
+    for (const char *n; d && (n = g_dir_read_name(d));) {
+        if (!g_ascii_isdigit(*n)) continue;
+        g_autofree char *fds = g_strdup_printf("/proc/%s/fd", n);
+        GDir *f = g_dir_open(fds, 0, NULL); /* fails for other users' programs */
+        for (const char *m; f && (m = g_dir_read_name(f));) {
+            char path[96], link[64];
+            unsigned long inode;
+            g_snprintf(path, sizeof path, "%s/%s", fds, m);
+            ssize_t len = readlink(path, link, sizeof link - 1);
+            if (len <= 0) continue;
+            link[len] = 0;
+            if (sscanf(link, "socket:[%lu]", &inode) != 1) continue;
+            int port = GPOINTER_TO_INT(g_hash_table_lookup(mine, GSIZE_TO_POINTER(inode)));
+            Proc p;
+            /* workers share their parent's socket; /proc is in pid order, so the parent wins */
+            if (!port || g_hash_table_contains(listed, GINT_TO_POINTER(port)) ||
+                !read_proc(atoi(n), &p) || (hog_only && strcmp(hog_only, p.comm)) || !closable(&p))
+                continue;
+            g_hash_table_add(listed, GINT_TO_POINTER(port));
+            Port *q = g_new0(Port, 1);
+            q->port = port;
+            q->pid = p.pid;
+            q->start = p.start;
+            q->name = nice_name(&p);
+            g_autofree char *cwd = g_strdup_printf("/proc/%d/cwd", p.pid);
+            g_autofree char *dir = g_file_read_link(cwd, NULL);
+            g_autofree char *base = dir ? g_path_get_basename(dir) : g_strdup("");
+            q->where = g_utf8_make_valid(base, -1); /* usually the project's folder */
+            g_ptr_array_add(out, q);
+        }
+        if (f) g_dir_close(f);
+    }
+    if (d) g_dir_close(d);
+
+    GHashTableIter it;
+    gpointer key;
+    g_hash_table_iter_init(&it, others);
+    while (!hog_only && g_hash_table_iter_next(&it, &key, NULL)) {
+        int port = GPOINTER_TO_INT(key);
+        const char *name = service_name(port);
+        if (!name || g_hash_table_contains(listed, key)) continue;
+        Port *q = g_new0(Port, 1);
+        q->port = port;
+        q->name = g_strdup(name);
+        q->where = g_strdup("system service");
+        g_ptr_array_add(out, q);
+    }
+    g_ptr_array_sort(out, port_order);
+    if (out->len > MAX_ROWS) g_ptr_array_set_size(out, MAX_ROWS);
+    g_ptr_array_unref(ports);
+    ports = out;
+    retarget();
+    redraw();
+}
+
+static void port_stop(int row) {
+    Port *p = ports->pdata[row];
+    if (stop_pid != p->pid) { stop_pid = p->pid; return; } /* ask first */
+    stop_pid = 0;
+    if (same_process(p->pid, p->start) && !kill(p->pid, SIGTERM))
+        show_toast(g_strdup_printf("Asked %s to stop", p->name), 1500);
+}
+
+static void tab_refresh(void) {
+    if (tab == TAB_SOUND) apps_refresh();
+    else if (tab == TAB_PORTS) ports_refresh();
+}
+
 /* ---------- media players (MPRIS) ---------- */
 static void player_free(gpointer p) {
     Player *pl = p;
@@ -1210,12 +1536,12 @@ static void got_position(GObject *src, GAsyncResult *res, gpointer u) {
 }
 
 static gboolean tick(gpointer u) {
-    (void)u;
     if (cur)
         g_dbus_connection_call(bus, cur->name, MPRIS_PATH, PROPS, "Get",
                                g_variant_new("(ss)", MPRIS_PLAYER, "Position"),
                                G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, 1000,
                                NULL, got_position, NULL);
+    if (u) tab_refresh();
     return G_SOURCE_CONTINUE;
 }
 
@@ -1430,9 +1756,9 @@ static void toggle_pin(int row) {
     retarget();
 }
 
-static void copy_row(int row, Time t) {
+static void copy_text(const char *s, Time t) {
     g_free(owned_text);
-    owned_text = g_strdup(row_text(row));
+    owned_text = g_strdup(s);
     XSetSelectionOwner(dpy, A_CLIPBOARD, win, t);
     if (XGetSelectionOwner(dpy, A_CLIPBOARD) == win) show_toast(g_strdup("Copied"), 1200);
 }
@@ -1497,8 +1823,8 @@ static gboolean do_expand(gpointer u) {
     hover_id = 0;
     if (alert_on) return G_SOURCE_REMOVE;
     expanded = TRUE;
-    tick(NULL);
-    if (!tick_id) tick_id = g_timeout_add_seconds(1, tick, NULL);
+    tick(GINT_TO_POINTER(1));
+    if (!tick_id) tick_id = g_timeout_add_seconds(1, tick, GINT_TO_POINTER(1));
     retarget();
     return G_SOURCE_REMOVE;
 }
@@ -1657,7 +1983,22 @@ static void on_click(Hit h, Time t) {
     case HIT_NEXT: player_call("Next"); break;
     case HIT_PAUSE: clip_paused = !clip_paused; break;
     case HIT_CLEAR: g_ptr_array_set_size(hist, 0); retarget(); break;
-    case HIT_ROW: copy_row(h.row, t); break;
+    case HIT_ROW: copy_text(row_text(h.row), t); break;
+    case HIT_TAB:
+        tab = h.row;
+        stop_pid = 0;
+        tab_refresh();
+        retarget();
+        break;
+    case HIT_APP: app_mute(h.row); break;
+    case HIT_PORT: {
+        Port *p = ports->pdata[h.row];
+        g_autofree char *addr = g_strdup_printf("%slocalhost:%d", p->pid ? "http://" : "", p->port);
+        if (p->pid) launch("xdg-open", addr);
+        else copy_text(addr, t);
+        break;
+    }
+    case HIT_STOP: port_stop(h.row); break;
     case HIT_PIN: toggle_pin(h.row); break;
     }
     redraw();
@@ -1721,6 +2062,8 @@ static void on_event(XEvent *e) {
         break;
     case MotionNotify:
         mouse_x = e->xmotion.x; mouse_y = e->xmotion.y;
+        if (sliding >= 0) { slide_to(mouse_x); break; }
+        if (stop_pid && hit_test(mouse_x, mouse_y).kind != HIT_STOP) stop_pid = 0;
         if (pressed) {
             int dx = e->xmotion.x_root - press_rx, dy = e->xmotion.y_root - press_ry;
             if (!dragging && hypot(dx, dy) > DRAG_SLOP) dragging = TRUE;
@@ -1737,12 +2080,22 @@ static void on_event(XEvent *e) {
         if (editing && hit_test(e->xbutton.x, e->xbutton.y).kind == HIT_NONE) {
             note_stop();
         } else if (e->xbutton.button == 1) {
+            Hit h = hit_test(e->xbutton.x, e->xbutton.y);
             pressed = TRUE;
             dragging = FALSE;
+            if (h.kind == HIT_SLIDER && !editing) {
+                sliding = h.row;
+                slide_to(e->xbutton.x);
+                break;
+            }
             press_rx = e->xbutton.x_root; press_ry = e->xbutton.y_root;
             press_cx = pill_cx; press_py = pill_y;
         } else if (e->xbutton.button == 4 || e->xbutton.button == 5) {
-            if (hit_test(e->xbutton.x, e->xbutton.y).kind <= HIT_NEXT) {
+            Hit h = hit_test(e->xbutton.x, e->xbutton.y);
+            int step = e->xbutton.button == 4 ? 5 : -5;
+            if (h.kind == HIT_APP || h.kind == HIT_SLIDER) {
+                app_volume(h.row, ((App *)apps->pdata[h.row])->vol + step);
+            } else if (h.kind <= HIT_NEXT) {
                 vol_steps += e->xbutton.button == 4 ? 1 : -1;
                 if (!vol_id) vol_id = g_timeout_add(40, volume_flush, NULL);
             }
@@ -1751,7 +2104,9 @@ static void on_event(XEvent *e) {
     case ButtonRelease:
         if (e->xbutton.button != 1 || !pressed) break;
         pressed = FALSE;
-        if (dragging) {
+        if (sliding >= 0) {
+            sliding = -1;
+        } else if (dragging) {
             dragging = FALSE;
             place(TRUE);
             update_input_shape();
@@ -1762,6 +2117,7 @@ static void on_event(XEvent *e) {
         }
         pointer_check(); /* it may have ended up outside while the button was down */
         break;
+    case MappingNotify: XRefreshKeyboardMapping(&e->xmapping); break; /* layout changed */
     case KeyPress: if (editing) note_key(&e->xkey); break;
     case SelectionRequest: serve_selection(&e->xselectionrequest); break;
     case SelectionNotify: receive_selection(&e->xselection); break;
@@ -1862,6 +2218,8 @@ int main(int argc, char **argv) {
     hist = g_ptr_array_new_with_free_func(g_free);
     pins = g_ptr_array_new_with_free_func(g_free);
     note = g_string_new(NULL);
+    apps = g_ptr_array_new_with_free_func(app_free);
+    ports = g_ptr_array_new_with_free_func(port_free);
     pins_load();
     x_init();
     load_position();

@@ -7,7 +7,7 @@ over it, and pops up when a download or slow command finishes.
 ![hoverpill](docs/screenshot.png)
 
 Written in C. It sleeps until something happens, apart from a quick look at CPU
-and memory every 15 seconds. Measured on Ubuntu 22.04: 11 to 17 MB resident, of which
+and memory every 15 seconds, and a refresh each second while the panel is open. Measured on Ubuntu 22.04: 11 to 17 MB resident, of which
 1 to 2 MB is its own and the rest is libraries shared with other apps. CPU use over
 an idle minute was too small to measure.
 
@@ -23,10 +23,16 @@ an idle minute was too small to measure.
 | Click a row's pin | Keep it across restarts |
 | Click "Write a note…" | Type a line; Enter saves, Esc stops, Ctrl+V pastes |
 | Click Notes | Open `quick-notes.txt` in your Documents folder |
+| Sound tab | Set each app's volume; click a name to mute it |
+| Ports tab | See your local servers; click to open in the browser, or Stop |
 | Drag | Move the pill (it remembers where) |
 
 Works with any player that supports MPRIS, such as Spotify and most browsers.
 It hides while an app is fullscreen.
+
+The Ports tab hides the random high ports that apps use privately. Databases and other
+servers run by the system are listed without Stop, and clicking one copies its address.
+Stop asks twice, then asks the program to quit.
 
 ## Pop-ups
 
@@ -76,5 +82,5 @@ Quit with `pkill -x hoverpill`. Remove with `make uninstall`.
 
 - [x] 0.1: pill, music, copy history, pinned snippets
 - [x] 0.2: pop-ups for resource hogs, finished commands and downloads; quick note
-- [ ] 0.3: port list, app volume mixer
+- [x] 0.3: port list, app volume mixer
 - [ ] 0.4: drop shelf, text from screen

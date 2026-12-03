@@ -11,14 +11,25 @@ if [ -z "$IN_BUS" ]; then
 fi
 export XDG_CONFIG_HOME=$OUT/config DISPLAY=:77
 mkdir -p "$OUT/bin" "$XDG_CONFIG_HOME"
-printf '#!/bin/sh\necho "$@" >> "%s/pactl.log"\n[ "$1" = get-sink-volume ] && echo "Volume: front-left: 32768 /  50%% / -18 dB"\nexit 0\n' "$OUT" > "$OUT/bin/pactl"
+cat > "$OUT/bin/pactl" <<SH
+#!/bin/sh
+echo "\$@" >> "$OUT/pactl.log"
+[ "\$1" = get-sink-volume ] && echo "Volume: front-left: 32768 /  50% / -18 dB"
+[ "\$1" = list ] && cat "$OUT/streams"
+exit 0
+SH
+stream() { printf 'Sink Input #%s\n\tMute: %s\n\tVolume: front-left: 1 /  %s%% / 0 dB,   front-right: 1 /  %s%% / 0 dB\n\tProperties:\n\t\tmedia.name = "x"\n\t\tapplication.name = "%s"\n\n' "$1" "$2" "$3" "$3" "$4"; }
+{ stream 7 no 80 Spotify; stream 8 no 40 Brave; stream 9 no 40 Brave; stream 12 yes 100 'A Game With A Long Name'; } > "$OUT/streams"
 chmod +x "$OUT/bin/pactl"; export PATH=$OUT/bin:$PATH; : > "$OUT/pactl.log"
-DISPLAY=${HOST_DISPLAY:-:0} Xephyr :77 -screen 900x700 -ac -no-host-grab >/dev/null 2>&1 &
+# Two nested servers: Xephyr passes on the mouse and key state of whatever is around it, so
+# the outer one goes deaf to your desktop and the inner one, where we test, hears nothing.
+DISPLAY=${HOST_DISPLAY:-:0} Xephyr :76 -screen 920x720 -ac -no-host-grab >/dev/null 2>&1 &
+sleep 1.5
+for d in mouse keyboard; do DISPLAY=:76 xinput disable "Xephyr virtual $d"; done
+DISPLAY=:76 Xephyr :77 -screen 900x700 -ac -no-host-grab >/dev/null 2>&1 &
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 sleep 1.5
 xsetroot -solid '#b9c4cf'
-# your real mouse and keyboard must not leak in; xdotool uses separate XTEST devices
-for d in mouse keyboard; do xinput disable "Xephyr virtual $d"; done
 convert -size 300x300 gradient:'#ff5a36'-'#5b1fa8' "$OUT/art.png"
 python3 tests/fake_player.py "${ART_URL:-file://$OUT/art.png}" > "$OUT/player.log" & sleep 1
 xdotool mousemove 100 600
@@ -31,10 +42,19 @@ printf '#!/bin/sh\necho "$@" >> "%s/open.log"\n' "$OUT" > "$OUT/bin/xdg-open"; c
 ./hoverpill 2> "$OUT/stderr.log" & PILL=$!
 
 fails=0
-ok() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; fails=$((fails + 1)); fi; }
+ok() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; fails=$((fails + 1)); state_dump; fi; }
+state_dump() { # what the pointer is over, and the part of the pill that takes input
+    xdotool getmouselocation | sed 's/^/      /'
+    xwininfo -name hoverpill -shape 2>&1 | grep -iE 'map state|input|extents' | sed 's/^/    /'
+    import -window root "$OUT/fail-$fails.png"
+}
 shot() { import -window root "$OUT/$1.png"; }
 calls() { grep -c "^$1$" "$OUT/player.log"; }
-at() { xdotool mousemove "$1" "$2"; sleep 0.1; }
+at() {
+    xdotool mousemove "$1" "$2"; sleep 0.1
+    local got; got=$(xdotool getmouselocation | cut -d' ' -f1,2)
+    [ "$got" = "x:$1 y:$2" ] || echo "note  pointer is at $got, not $1 $2: something else moved it"
+}
 click() { at "$1" "$2"; xdotool click 1; sleep 0.5; }
 put() { printf "$1" | xclip -selection clipboard -i; sleep 0.4; }
 get() { timeout 2 xclip -selection clipboard -o; }
@@ -116,6 +136,24 @@ hogtest > /dev/null & HOG=$!; sleep 11.5; shot 13-hog
 click 570 75; shot 14-sure
 ok "close asks first"                 'kill -0 $HOG 2>/dev/null'
 click 570 75;                         ok "second click closes it"     '! kill -0 $HOG 2>/dev/null'
+# --- tabs: Sound at x ~378, Ports ~426, y 141; rows from y 154. Slider x 416..560
+away 4
+at 450 20; sleep 1; click 378 141; away 0; at 450 182; sleep 0.3; shot 16-sound
+xdotool mousemove 473 168 mousedown 1; sleep 0.1; xdotool mousemove 488 168; sleep 0.1
+xdotool mousemove 700 400; sleep 0.1; xdotool mouseup 1; sleep 0.4
+ok "slider sets one app, to 100 at most" 'grep -q "set-sink-input-volume 7 50%" "$OUT/pactl.log" && grep -q "set-sink-input-volume 7 100%" "$OUT/pactl.log"'
+ok "slider does not move the pill"    '[ ! -e "$XDG_CONFIG_HOME/hoverpill/position" ]'
+at 450 20; sleep 1; at 340 196; xdotool click 4; sleep 0.4
+ok "scroll changes all of an app's streams" 'grep -q "set-sink-input-volume 8 45%" "$OUT/pactl.log" && grep -q "set-sink-input-volume 9 45%" "$OUT/pactl.log"'
+click 340 224;                        ok "click on a name unmutes"    'grep -q "set-sink-input-mute 12 0" "$OUT/pactl.log"'
+mkdir -p "$OUT/srv/my-project"; cp "$(readlink -f "$(command -v python3)")" "$OUT/srv/hogtest"
+( cd "$OUT/srv/my-project" && PYTHONHOME=/usr exec "$OUT/srv/hogtest" -m http.server 18080 --bind 127.0.0.1 ) > /dev/null 2>&1 & SRV=$!
+sleep 1; click 426 141; sleep 0.5; at 450 168; sleep 0.3; shot 17-ports
+click 400 168;                        ok "port opens in the browser"  'grep -q "^http://localhost:18080$" "$OUT/open.log"'
+click 594 168; shot 18-stop;          ok "stop asks first"            'kill -0 $SRV 2>/dev/null'
+at 400 168; click 594 168;            ok "moving away forgets the question" 'kill -0 $SRV 2>/dev/null'
+click 594 168;                        ok "second click stops it"      '! kill -0 $SRV 2>/dev/null'
+sleep 1.8; shot 19-no-ports; click 320 141
 away 4
 xdotool mousemove 450 20 mousedown 1; sleep 0.05
 for y in 200 400 600 670; do xdotool mousemove 450 $y; sleep 0.05; done
