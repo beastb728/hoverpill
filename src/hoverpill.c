@@ -13,6 +13,7 @@
 #include <X11/extensions/Xrandr.h>
 #include <X11/extensions/shape.h>
 #include <cairo-xlib.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <gio/gio.h>
@@ -29,6 +30,10 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+#include "calc.h"
+#include "qr.h"
+#include "share.h"
 
 /* ---------- layout ---------- */
 #define PILL_H 32
@@ -80,14 +85,18 @@
 #define MPRIS_PATH "/org/mpris/MediaPlayer2"
 #define PROPS "org.freedesktop.DBus.Properties"
 
+#define QR_PX 6
+#define QR_TIME 300            /* s a code stays up */
+#define GLARE_AFTER 3          /* s on a distracting window */
+#define STOMP_AFTER 20
 #define GUESS_TIME 10          /* s */
 #define GUESS_LABEL "Guess the song"
 
 /* ---------- settings ---------- */
 enum { S_FUN, S_OUTFITS, S_GUESS, S_NOTES, S_CLIP, S_SOUND, S_PORTS, S_SHELF, S_DOWNLOADS,
-       S_COMMANDS, S_HOGS, S_SIZE, S_GLASS, S_ROWS, /* the rest have no row of their own */
+       S_COMMANDS, S_HOGS, S_GUARD, S_KEY, S_SIZE, S_GLASS, S_SKIN, S_ROWS, /* the rest have no row of their own */
        S_FOCUS = S_ROWS, S_BIRTHDAY, S_COUNT };
-static const struct { const char *key, *label; int def, values; const char *names[3]; } spec[S_COUNT] = {
+static const struct { const char *key, *label; int def, values; const char *names[6]; } spec[S_COUNT] = {
     [S_FUN] = {"fun", "Blob and fun", 1, 2, {0}},
     [S_OUTFITS] = {"outfits", "Outfits", 1, 2, {0}},
     [S_GUESS] = {"guess", "Guess the song", 0, 2, {0}},
@@ -99,8 +108,11 @@ static const struct { const char *key, *label; int def, values; const char *name
     [S_DOWNLOADS] = {"downloads", "Download pop-ups", 1, 2, {0}},
     [S_COMMANDS] = {"commands", "Slow command pop-ups", 1, 2, {0}},
     [S_HOGS] = {"hogs", "Busy app pop-ups", 1, 2, {0}},
+    [S_GUARD] = {"guard", "Focus guard", 1, 2, {0}},
+    [S_KEY] = {"key", "Ctrl+Alt+Space to type", 1, 2, {0}},
     [S_SIZE] = {"size", "Size", 1, 3, {"Small", "Normal", "Large"}},
     [S_GLASS] = {"glass", "See-through", 1, 3, {"Less", "Normal", "More"}},
+    [S_SKIN] = {"skin", "Colour", 0, 6, {"Album", "Slime", "Lava", "Galaxy", "Ocean", "Candy"}},
     [S_FOCUS] = {"focus", NULL, 25, 91, {0}},        /* minutes */
     [S_BIRTHDAY] = {"birthday", NULL, 0, 1232, {0}}, /* month * 100 + day */
 };
@@ -115,7 +127,7 @@ static cairo_surface_t *surf;
 
 static Atom D_AWARE, D_ENTER, D_POSITION, D_STATUS, D_LEAVE, D_DROP, D_FINISHED, D_SELECTION,
     D_TYPES, D_COPY, A_URIS, A_PLAIN, A_DROPPED;
-static Atom A_NOTE, A_CLIPBOARD, A_TARGETS, A_UTF8, A_TEXT_UTF8, A_PROP, A_PWHINT,
+static Atom A_WMNAME, A_NOTE, A_CLIPBOARD, A_TARGETS, A_UTF8, A_TEXT_UTF8, A_PROP, A_PWHINT,
     A_ACTIVE, A_STATE, A_FULLSCREEN, A_WORKAREA;
 
 static int pill_cx, pill_y;    /* pill centre x and top y, in screen pixels */
@@ -149,6 +161,14 @@ static guint64 stamp_counter;
 static gint64 position;
 static char *art_url, *shown_track;
 static cairo_surface_t *art_surf;
+static double art_tint[3] = {0.09, 0.09, 0.11}, art_accent[3] = {0.85, 0.85, 0.9};
+static const struct { double top[3], bottom[3], accent[3]; } skins[] = {
+    {{0.10, 0.30, 0.12}, {0.04, 0.17, 0.08}, {0.60, 1.00, 0.40}}, /* slime */
+    {{0.36, 0.09, 0.03}, {0.16, 0.03, 0.03}, {1.00, 0.62, 0.22}}, /* lava */
+    {{0.15, 0.08, 0.32}, {0.04, 0.04, 0.13}, {0.78, 0.62, 1.00}}, /* galaxy */
+    {{0.03, 0.24, 0.34}, {0.02, 0.10, 0.22}, {0.40, 0.88, 1.00}}, /* ocean */
+    {{0.38, 0.13, 0.28}, {0.22, 0.10, 0.32}, {1.00, 0.66, 0.84}}, /* candy */
+};
 static double tint[3] = {0.09, 0.09, 0.11}, accent[3] = {0.85, 0.85, 0.9};
 static int vol_steps;
 
@@ -174,7 +194,7 @@ static guint note_id;
 static XIM xim;
 static XIC xic;
 
-enum { TAB_CLIP, TAB_SOUND, TAB_PORTS, TAB_SHELF, TABS, TAB_SETTINGS = TABS, TAB_NONE };
+enum { TAB_CLIP, TAB_SOUND, TAB_PORTS, TAB_SHELF, TABS, TAB_SETTINGS = TABS, TAB_ACTIONS, TAB_QR, TAB_NONE };
 static const struct { const char *label; int width, opt; } tabs[TABS] = {
     {"Clipboard", 68, S_CLIP}, {"Sound", 50, S_SOUND}, {"Ports", 46, S_PORTS}, {"Shelf", 56, S_SHELF}};
 static int tab, tab_before;
@@ -199,7 +219,8 @@ static gboolean off_sure;      /* asked before emptying the shelf */
 static gboolean scanning;      /* picking a piece of screen to read */
 
 /* The blob. Moods that pass go in `mood`; the rest follow from what's going on. */
-typedef enum { M_AWAKE, M_HAPPY, M_SLEEP, M_SWEAT, M_FAINT, M_OPEN, M_CHOMP, M_ANNOYED } Mood;
+typedef enum { M_AWAKE, M_HAPPY, M_SLEEP, M_SWEAT, M_FAINT, M_OPEN, M_CHOMP, M_ANNOYED,
+               M_GIGGLE } Mood;
 static gboolean fun = TRUE, asleep, blinking, sweating;
 static Mood mood;
 static int test_mood = -1, nap = NAP;
@@ -228,13 +249,39 @@ static char *stash;            /* a note draft, put aside while guessing */
 static gint64 party_until;
 static int test_date;
 
+/* Things to do with a shelf item. */
+typedef enum { DO_PHONE, DO_SHRINK, DO_JPG, DO_PNG, DO_MERGE, DO_ZIP } Deed;
+static struct { Deed deed; char label[48]; } deeds[6];
+static int deed_count;
+static GStrv deed_paths, deed_pdfs;
+static char *deed_text, *deed_title;
+static guint8 qr[QR_SIZE][QR_SIZE];
+static guint qr_id;
+static gboolean working;       /* a helper program is running */
+
+/* What pressing Enter in the note box would do. */
+static enum { B_NOTE, B_BIRTHDAY, B_CALC, B_TIMER, B_BLOCK, B_UNBLOCK, B_APP } box;
+static char *box_label, *box_arg;
+static double box_value;
+typedef struct { char *name, *low, *path; } Program;
+static GPtrArray *programs;    /* only while typing */
+
+static GStrv distractions;
+static gboolean distracted, glaring;
+static gint64 distracted_at;
+static guint guard_id;
+static int focus_mins;
+
+static int wiggles, wiggle_x, wiggle_dir;
+static gint64 wiggled_at;
+
 static char **child_env;       /* our environment before we trimmed it */
 
 enum { HIT_NONE, HIT_CARD, HIT_PREV, HIT_PLAY, HIT_NEXT, HIT_PAUSE, HIT_CLEAR,
        HIT_ROW, HIT_PIN, HIT_NOTE, HIT_NOTES, HIT_ALERT, HIT_BTN,
        HIT_TAB, HIT_APP, HIT_SLIDER, HIT_PORT, HIT_STOP, HIT_SHELF, HIT_UNSHELF,
        HIT_SCAN, HIT_OFF, HIT_FACE, HIT_GEAR,
-       HIT_DONE, HIT_SET, HIT_TIMER, HIT_REVEAL };
+       HIT_DONE, HIT_SET, HIT_TIMER, HIT_REVEAL, HIT_MORE, HIT_DEED };
 typedef struct { int kind, row; } Hit;
 
 static void retarget(void);
@@ -250,6 +297,15 @@ static void draw_outfit(cairo_t *cr, double cx, double cy, double s);
 static void focus_start(int what);
 static void guess_end(gboolean right);
 static void tab_refresh(void);
+static void tab_open(int t);
+static void qr_close(void);
+static void guard_check(void);
+static void box_update(void);
+static void box_set(int kind, char *label, const char *arg);
+static void key_grab(gboolean on);
+static void check_fullscreen(void);
+static int index_of(GPtrArray *a, const char *s);
+static void wobble(double push);
 static void pointer_check(void);
 static gboolean do_collapse(gpointer u);
 
@@ -331,7 +387,7 @@ static int tab_x(int i) {
 }
 
 static void tab_fix(void) { /* never sit on a tab that has been switched off */
-    if (tab == TAB_SETTINGS || (tab < TABS && opt[tabs[tab].opt])) return;
+    if ((tab >= TAB_SETTINGS && tab < TAB_NONE) || (tab < TABS && opt[tabs[tab].opt])) return;
     for (tab = 0; tab < TABS && !opt[tabs[tab].opt]; tab++) {}
     if (tab == TABS) tab = TAB_NONE;
 }
@@ -346,9 +402,12 @@ static int alert_h(void) { return alert->btn[0] ? 92 : 60; }
 static int list_rows(void) {
     return tab == TAB_SOUND ? (int)apps->len : tab == TAB_PORTS ? (int)ports->len
          : tab == TAB_SHELF ? (int)shelf->len : tab == TAB_SETTINGS ? S_ROWS
-         : tab == TAB_NONE ? 0 : rows();
+         : tab == TAB_ACTIONS ? deed_count : tab == TAB_NONE || tab == TAB_QR ? 0 : rows();
 }
-static int panel_h(void) { return LIST_Y + MAX(list_rows(), 1) * ROW_H + PAD - 4; }
+static int panel_h(void) {
+    if (tab == TAB_QR) return LIST_Y + (QR_SIZE + 8) * QR_PX + 30;
+    return LIST_Y + MAX(list_rows(), 1) * ROW_H + PAD - 4;
+}
 
 /* ---------- text ---------- */
 static PangoLayout *make_layout(cairo_t *cr, const char *text, const char *font, int width) {
@@ -497,7 +556,7 @@ static Hit hit_test(int wx, int wy) {
     if (y < HEAD_Y)
         return (Hit){x >= PANEL_W - 44 ? HIT_SCAN : x >= PANEL_W - 96 ? HIT_NOTES : HIT_NOTE, 0};
     if (y < LIST_Y) {
-        if (tab == TAB_SETTINGS) return (Hit){x >= PANEL_W - PAD - 44 ? HIT_DONE : HIT_NONE, 0};
+        if (tab >= TAB_SETTINGS && tab < TAB_NONE) return (Hit){x >= PANEL_W - PAD - 44 ? HIT_DONE : HIT_NONE, 0};
         for (int i = 0; i < TABS; i++)
             if (opt[tabs[i].opt] && x >= tab_x(i) - 8 && x < tab_x(i) + tabs[i].width - 8)
                 return (Hit){HIT_TAB, i};
@@ -508,12 +567,13 @@ static Hit hit_test(int wx, int wy) {
     int i = (y - LIST_Y) / ROW_H;
     if (i >= list_rows()) return (Hit){HIT_NONE, 0};
     if (tab == TAB_SETTINGS) return (Hit){HIT_SET, i};
+    if (tab == TAB_ACTIONS) return (Hit){HIT_DEED, i};
     if (tab == TAB_SOUND) return (Hit){x >= SLIDER_X - 8 ? HIT_SLIDER : HIT_APP, i};
     if (tab == TAB_PORTS) {
         Port *p = ports->pdata[i];
         return (Hit){p->pid && x >= PANEL_W - 56 ? HIT_STOP : HIT_PORT, i};
     }
-    if (tab == TAB_SHELF) return (Hit){x >= PANEL_W - 40 ? HIT_UNSHELF : HIT_SHELF, i};
+    if (tab == TAB_SHELF) return (Hit){x >= PANEL_W - 36 ? HIT_UNSHELF : x >= PANEL_W - 64 ? HIT_MORE : HIT_SHELF, i};
     if (i < rows()) return (Hit){x >= PANEL_W - 40 ? HIT_PIN : HIT_ROW, i};
     return (Hit){HIT_NONE, 0};
 }
@@ -659,18 +719,47 @@ static void draw_ports(cairo_t *cr, Hit hot) {
     }
 }
 
+static void draw_deeds(cairo_t *cr, Hit hot) {
+    if (!deed_count) text_at(cr, "Nothing I can do with this one", F_PILL, PAD, LIST_Y + ROW_H / 2, 0, 0.5);
+    for (int i = 0; i < deed_count; i++) {
+        if (hot.kind == HIT_DEED && hot.row == i) row_highlight(cr, i);
+        text_at(cr, deeds[i].label, F_PILL, PAD, LIST_Y + i * ROW_H + ROW_H / 2, 0, 0.95);
+    }
+}
+
+static void draw_qr(cairo_t *cr) {
+    double side = (QR_SIZE + 8) * QR_PX, x0 = (PANEL_W - side) / 2;
+    rrect(cr, x0, LIST_Y, side, side, 10);
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    cairo_fill(cr);
+    cairo_set_source_rgb(cr, 0, 0, 0);
+    for (int y = 0; y < QR_SIZE; y++)
+        for (int x = 0; x < QR_SIZE; x++)
+            if (qr[y][x]) cairo_rectangle(cr, x0 + (x + 4) * QR_PX, LIST_Y + (y + 4) * QR_PX, QR_PX, QR_PX);
+    cairo_fill(cr);
+    const char *how = "Scan with your phone, on the same Wi-Fi";
+    text_at(cr, how, F_SMALL, (PANEL_W - text_width(how, F_SMALL)) / 2, LIST_Y + side + 15, 0, 0.7);
+}
+
 static void draw_shelf(cairo_t *cr, Hit hot) {
     if (!shelf->len)
         text_at(cr, "Drag files, links or text onto the pill", F_PILL, PAD, LIST_Y + ROW_H / 2, 0, 0.5);
     for (int i = 0; i < (int)shelf->len; i++) {
         Item *it = shelf->pdata[i];
         double cy = LIST_Y + i * ROW_H + ROW_H / 2;
-        gboolean on = (hot.kind == HIT_SHELF || hot.kind == HIT_UNSHELF) && hot.row == i;
+        gboolean on = (hot.kind == HIT_SHELF || hot.kind == HIT_UNSHELF || hot.kind == HIT_MORE) &&
+                      hot.row == i;
         if (on) row_highlight(cr, i);
         text_at(cr, it->label, F_PILL, PAD, cy, PANEL_W - PAD - 84, 0.95);
         if (!on) {
             text_at(cr, it->kind, F_SMALL, PANEL_W - PAD - text_width(it->kind, F_SMALL), cy, 0, 0.5);
             continue;
+        }
+        cairo_set_source_rgba(cr, 1, 1, 1, hot.kind == HIT_MORE ? 1 : 0.6);
+        for (int k = -1; k <= 1; k++) {
+            cairo_new_path(cr);
+            cairo_arc(cr, PANEL_W - 50 + k * 5, cy, 1.7, 0, 2 * G_PI);
+            cairo_fill(cr);
         }
         cairo_set_source_rgba(cr, 1, 1, 1, hot.kind == HIT_UNSHELF ? 1 : 0.6);
         cairo_set_line_width(cr, 1.6);
@@ -785,7 +874,7 @@ static void draw_note(cairo_t *cr, Hit hot) {
             cairo_fill(cr);
         }
     }
-    text_at(cr, editing ? (note_is_guess ? "Guess" : "Save") : "Notes", F_SMALL, PANEL_W - 86, NOTE_Y + 14, 0,
+    text_at(cr, editing ? (note_is_guess ? "Guess" : box == B_NOTE ? "Save" : "Go") : "Notes", F_SMALL, PANEL_W - 86, NOTE_Y + 14, 0,
             hot.kind == HIT_NOTES ? 1 : 0.6);
     draw_scan(cr, PANEL_W - 23, NOTE_Y + 14, hot.kind == HIT_SCAN);
 }
@@ -817,10 +906,13 @@ static void draw_panel(cairo_t *cr, Hit hot) {
     }
 
     if (opt[S_NOTES]) draw_note(cr, hot);
-    if (toast) {
-        text_at(cr, toast, F_SMALL, PAD, HEAD_Y + 13, tab == TAB_CLIP ? 200 : 300, 0.8);
-    } else if (tab == TAB_SETTINGS) {
-        text_at(cr, "Settings", F_SMALL, PAD, HEAD_Y + 13, 0, 1);
+    if (editing && !note_is_guess && box_label) {
+        g_autofree char *enter = g_strdup_printf("Enter: %s", box_label);
+        text_at(cr, enter, F_SMALL, PAD, HEAD_Y + 13, tab == TAB_CLIP ? 200 : 260, 1);
+    } else if (toast) {
+        text_at(cr, toast, F_SMALL, PAD, HEAD_Y + 13, tab == TAB_CLIP ? 200 : 260, 0.8);
+    } else if (tab >= TAB_SETTINGS && tab < TAB_NONE) {
+        text_at(cr, tab == TAB_SETTINGS ? "Settings" : deed_title, F_SMALL, PAD, HEAD_Y + 13, 250, 1);
     } else {
         for (int i = 0; i < TABS; i++) {
             if (!opt[tabs[i].opt]) continue;
@@ -834,10 +926,12 @@ static void draw_panel(cairo_t *cr, Hit hot) {
             cairo_fill(cr);
         }
     }
-    if (tab == TAB_SETTINGS) {
+    if (tab >= TAB_SETTINGS && tab < TAB_NONE) {
         text_at(cr, "Done", F_SMALL, PANEL_W - PAD - text_width("Done", F_SMALL), HEAD_Y + 13, 0,
                 hot.kind == HIT_DONE ? 1 : 0.6);
-        draw_settings(cr, hot);
+        if (tab == TAB_SETTINGS) draw_settings(cr, hot);
+        else if (tab == TAB_ACTIONS) draw_deeds(cr, hot);
+        else draw_qr(cr);
         return;
     }
     if (tab == TAB_NONE) {
@@ -910,9 +1004,19 @@ static void draw_alert(cairo_t *cr, double w, Hit hot) {
     }
 }
 
+static void colours_apply(void) {
+    const double *t = art_tint, *a = art_accent;
+    if (opt[S_SKIN]) { t = skins[opt[S_SKIN] - 1].top; a = skins[opt[S_SKIN] - 1].accent; }
+    memcpy(tint, t, sizeof tint);
+    memcpy(accent, a, sizeof accent);
+}
+
 static Mood mood_now(void) {
     if (test_mood >= 0) return test_mood;
     if (drop_over) return M_OPEN;
+    if (working) return M_CHOMP;
+    if (mood == M_GIGGLE) return mood;
+    if (glaring) return M_ANNOYED;
     if (mood != M_AWAKE) return mood;
     return sweating ? M_SWEAT : asleep ? M_SLEEP : M_AWAKE;
 }
@@ -933,7 +1037,7 @@ static void draw_face(cairo_t *cr, double cx, double cy, double s) {
             cairo_move_to(cr, ex - 2.5, ey - 2.5); cairo_line_to(cr, ex + 2.5, ey + 2.5);
             cairo_move_to(cr, ex + 2.5, ey - 2.5); cairo_line_to(cr, ex - 2.5, ey + 2.5);
             cairo_stroke(cr);
-        } else if (m == M_HAPPY || m == M_CHOMP) {
+        } else if (m == M_HAPPY || m == M_CHOMP || m == M_GIGGLE) {
             cairo_arc(cr, ex, ey + 1.5, 3, G_PI + 0.3, -0.3);
             cairo_stroke(cr);
         } else if (m == M_SLEEP || blinking) {
@@ -966,6 +1070,10 @@ static void draw_face(cairo_t *cr, double cx, double cy, double s) {
         cairo_fill_preserve(cr);
         cairo_set_source_rgb(cr, 1, 1, 1);
         cairo_stroke(cr);
+    } else if (m == M_GIGGLE) { /* a big laugh that shakes */
+        cairo_arc(cr, 0, 2 + bite, 4.8, 0, G_PI);
+        cairo_close_path(cr);
+        cairo_fill(cr);
     } else if (m == M_SLEEP) {
         cairo_arc(cr, 0, 5, 1.3, 0, 2 * G_PI);
         cairo_stroke(cr);
@@ -1006,7 +1114,7 @@ static void draw_outfit(cairo_t *cr, double cx, double cy, double s) {
     cairo_scale(cr, s, s);
     cairo_new_path(cr);
     cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
-    if (phase == F_WORK) { /* reading glasses */
+    if (phase == F_WORK && mood_now() != M_ANNOYED) { /* reading glasses; off for a good glare */
         cairo_set_source_rgb(cr, 1, 0.78, 0.35);
         cairo_set_line_width(cr, 1.4);
         for (int side = -1; side <= 1; side += 2) {
@@ -1102,8 +1210,33 @@ static void draw(void) {
     /* only the outline wobbles: rescaling the text every frame would be costly */
     rrect(cr, x - wob * 11, y + wob * 4.5, w + wob * 22, h - wob * 9, 16 + 2 * MAX(openness, alertness));
     cairo_clip_preserve(cr);
-    cairo_set_source_rgba(cr, tint[0], tint[1], tint[2], glass + (0.92 - glass) * MAX(openness, alertness));
+    double solid = glass + (0.92 - glass) * MAX(openness, alertness);
+    if (opt[S_SKIN]) {
+        const double *t = tint, *b = skins[opt[S_SKIN] - 1].bottom;
+        cairo_pattern_t *g = cairo_pattern_create_linear(0, y, 0, y + h);
+        cairo_pattern_add_color_stop_rgba(g, 0, t[0], t[1], t[2], solid);
+        cairo_pattern_add_color_stop_rgba(g, 1, b[0], b[1], b[2], solid);
+        cairo_set_source(cr, g);
+        cairo_pattern_destroy(g);
+    } else {
+        cairo_set_source_rgba(cr, tint[0], tint[1], tint[2], solid);
+    }
     cairo_fill_preserve(cr);
+    if (opt[S_SKIN] == 3) { /* stars, in the same places every time */
+        cairo_path_t *edge = cairo_copy_path(cr);
+        for (guint32 i = 1; i <= 130; i++) {
+            guint32 mix = i * 2654435761u; /* scatters them */
+            double sx = x + (mix >> 9) % PANEL_W, sy = y + (mix * 48271u >> 11) % 640;
+            if (sx > x + w || sy > y + h) continue;
+            cairo_new_path(cr);
+            cairo_arc(cr, sx, sy, i % 5 ? 0.6 : 1.1, 0, 2 * G_PI);
+            cairo_set_source_rgba(cr, 1, 1, 1, 0.25 + i % 4 * 0.12);
+            cairo_fill(cr);
+        }
+        cairo_new_path(cr);
+        cairo_append_path(cr, edge);
+        cairo_path_destroy(edge);
+    }
     if (drop_over) cairo_set_source_rgb(cr, accent[0], accent[1], accent[2]);
     else cairo_set_source_rgba(cr, 1, 1, 1, 0.16);
     cairo_set_line_width(cr, drop_over ? 4 : 2);
@@ -1213,7 +1346,7 @@ static void landed(void) {
 static gboolean fx_step(void) {
     gint64 now = g_get_monotonic_time();
     double dt = CLAMP((now - stepped_at) / 1e6, 0.001, 0.033);
-    gboolean busy = mood == M_CHOMP;
+    gboolean busy = mood == M_CHOMP || mood == M_GIGGLE || (working && fun);
     stepped_at = now;
 
     wob_v += (-420 * wob - 15 * wob_v) * dt;
@@ -1331,6 +1464,7 @@ static void show_toast(char *text, int ms) { /* takes text */
 }
 
 /* ---------- the blob ---------- */
+
 static void stir(void) { /* something happened: stay awake */
     active_at = g_get_monotonic_time();
     if (asleep) { asleep = FALSE; redraw(); }
@@ -1552,10 +1686,10 @@ static void turn_off(void) {
 }
 
 /* Asks the running pill to quit. FALSE if there is none. */
-static gboolean send_off(void) {
+static gboolean send_word(const char *word) {
     struct sockaddr_un a;
     int fd = open_socket(&a);
-    return fd >= 0 && sendto(fd, "off", 3, 0, (struct sockaddr *)&a, sizeof a) == 3;
+    return fd >= 0 && sendto(fd, word, strlen(word), 0, (struct sockaddr *)&a, sizeof a) > 0;
 }
 
 /* hoverpill --done STATUS SECONDS COMMAND, called by the shell hook */
@@ -1573,6 +1707,8 @@ static char *duration(int s) {
     return g_strdup_printf("%d h %d min", s / 3600, s / 60 % 60);
 }
 
+static void box_open(Time t);
+
 static gboolean on_done(int fd, GIOCondition c, gpointer u) {
     (void)c; (void)u;
     char buf[1024];
@@ -1580,6 +1716,7 @@ static gboolean on_done(int fd, GIOCondition c, gpointer u) {
     if (n <= 0) return G_SOURCE_CONTINUE;
     buf[n] = 0;
     if (!strcmp(buf, "off")) turn_off();
+    if (!strcmp(buf, "type")) { box_open(CurrentTime); return G_SOURCE_CONTINUE; }
     if (!opt[S_COMMANDS]) return G_SOURCE_CONTINUE;
     g_auto(GStrv) f = g_strsplit(buf, "\n", 3);
     if (g_strv_length(f) != 3) return G_SOURCE_CONTINUE;
@@ -1598,6 +1735,8 @@ static gboolean on_done(int fd, GIOCondition c, gpointer u) {
     alert_push(a);
     return G_SOURCE_CONTINUE;
 }
+
+static void box_open(Time t);
 
 static void commands_init(void) {
     struct sockaddr_un a;
@@ -2199,12 +2338,13 @@ static gboolean focus_tick(gpointer u) {
     }
     gboolean worked = phase == F_WORK;
     phase = F_OFF;
+    guard_check();
     Alert *a = g_new0(Alert, 1);
     a->kind = ALERT_FOCUS;
     a->ms = 60000;
     a->party = worked;
     a->title = g_strdup(worked ? "Nice work, take a break" : "Break's over");
-    a->detail = worked ? g_strdup_printf("%d minutes of focus done", opt[S_FOCUS])
+    a->detail = worked ? g_strdup_printf("%d minutes of focus done", focus_mins)
                        : g_strdup("Ready for another round?");
     a->btn[0] = "Stop";
     a->btn[1] = worked ? "Break" : "Focus";
@@ -2213,24 +2353,123 @@ static gboolean focus_tick(gpointer u) {
 }
 
 static void focus_start(int what) {
+    if (!focus_mins) focus_mins = opt[S_FOCUS];
     const char *test = g_getenv("HOVERPILL_TEST_FOCUS"); /* seconds */
-    int secs = test ? atoi(test) : what == F_WORK ? opt[S_FOCUS] * 60 : opt[S_FOCUS] >= 50 ? 600 : 300;
+    int secs = test ? atoi(test) : what == F_WORK ? focus_mins * 60 : focus_mins >= 50 ? 600 : 300;
     phase = what;
     focus_len = (gint64)MAX(1, secs) * G_USEC_PER_SEC; /* 36 minutes overflows an int */
     focus_end = g_get_monotonic_time() + focus_len;
     cancel(&focus_id);
     focus_tick(NULL);
+    guard_check();
 }
 
 static void focus_toggle(void) {
     if (!phase) {
+        focus_mins = opt[S_FOCUS];
         focus_start(F_WORK);
         show_toast(g_strdup_printf("Focusing for %d minutes", opt[S_FOCUS]), 2500);
         return;
     }
     cancel(&focus_id);
     phase = F_OFF;
+    guard_check();
     show_toast(g_strdup("Focus stopped"), 1500);
+}
+
+/* ---------- focus guard ---------- */
+static void distractions_load(void) {
+    static const char *usual[] = {"youtube", "netflix", "instagram", "reddit", "twitter", "tiktok",
+                                  "twitch", "facebook", "primevideo", "prime video", "hotstar", NULL};
+    g_autofree char *path = config_path("distractions"), *text = NULL;
+    if (distractions) return;
+    if (g_file_get_contents(path, &text, NULL, NULL) && g_utf8_validate(text, -1, NULL))
+        distractions = g_strsplit(g_strchomp(text), "\n", -1);
+    else distractions = g_strdupv((char **)usual);
+}
+
+static void distraction_set(const char *word, gboolean on) {
+    distractions_load();
+    g_autoptr(GPtrArray) keep = g_ptr_array_new();
+    for (int i = 0; distractions[i]; i++)
+        if (*distractions[i] && strcmp(distractions[i], word)) g_ptr_array_add(keep, distractions[i]);
+    if (on) g_ptr_array_add(keep, (char *)word);
+    g_ptr_array_add(keep, NULL);
+    GStrv fresh = g_strdupv((char **)keep->pdata);
+    g_strfreev(distractions);
+    distractions = fresh;
+    g_autofree char *text = g_strjoinv("\n", distractions);
+    save_file("distractions", text);
+    guard_check();
+}
+
+/* The title and program name of the window in use, in lower case. Never stored. */
+static char *active_text(void) {
+    Atom type; int fmt; unsigned long n, left; unsigned char *d = NULL;
+    g_autofree char *title = NULL;
+    XClassHint ch = {0};
+    if (!active_win) return g_strdup("");
+    if (XGetWindowProperty(dpy, active_win, A_WMNAME, 0, 256, False, A_UTF8, &type, &fmt, &n, &left,
+                           &d) == Success && d && n) title = g_utf8_make_valid((char *)d, n);
+    if (d) XFree(d);
+    if (!title) {
+        char *old = NULL;
+        if (XFetchName(dpy, active_win, &old) && old) title = g_utf8_make_valid(old, -1);
+        if (old) XFree(old);
+    }
+    XGetClassHint(dpy, active_win, &ch);
+    g_autofree char *cls = g_utf8_make_valid(ch.res_class ? ch.res_class : "", -1);
+    if (ch.res_class) XFree(ch.res_class);
+    if (ch.res_name) XFree(ch.res_name);
+    g_autofree char *both = g_strconcat(title ? title : "", "\n", cls, NULL);
+    return g_utf8_strdown(both, -1);
+}
+
+static void stomp(void) {
+    if (!fun || hidden || expanded || alert_on || dragging || flying || homing || home_id) return;
+    int mx, my, mw, mh;
+    monitor_at(pill_cx, pill_y, &mx, &my, &mw, &mh);
+    home_cx = pill_cx;
+    huff = TRUE;
+    fly(pill_cx < mx + mw / 2 ? 1300 : -1300, 0);
+}
+
+static gboolean guard_tick(gpointer u) {
+    (void)u;
+    int secs = (g_get_monotonic_time() - distracted_at) / G_USEC_PER_SEC;
+    if (secs >= GLARE_AFTER && !glaring) {
+        glaring = TRUE;
+        check_fullscreen(); /* it comes out even over a fullscreen video */
+        stir();
+        wobble(14);
+        int left = (focus_end - g_get_monotonic_time()) / G_USEC_PER_SEC;
+        show_toast(g_strdup_printf("Hey! %d min of focus left", left / 60 + 1), 4000);
+    } else if (secs >= STOMP_AFTER && (secs - STOMP_AFTER) % 30 == 0) {
+        stomp();
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+static void guard_check(void) {
+    gboolean now = FALSE;
+    if (phase == F_WORK && opt[S_GUARD]) {
+        distractions_load();
+        g_autofree char *text = active_text();
+        for (int i = 0; distractions[i] && !now; i++)
+            now = *distractions[i] && strstr(text, distractions[i]);
+    }
+    if (now == distracted) return;
+    distracted = now;
+    cancel(&guard_id);
+    if (now) {
+        distracted_at = g_get_monotonic_time();
+        guard_id = g_timeout_add_seconds(1, guard_tick, NULL);
+    } else if (glaring) {
+        glaring = FALSE;
+        check_fullscreen();
+        if (phase == F_WORK) { mood_set(M_HAPPY, 3000); show_toast(g_strdup("Back to it. Good choice"), 2500); }
+        redraw();
+    }
 }
 
 /* ---------- guess the song ---------- */
@@ -2307,8 +2546,9 @@ static Player *find_player(const char *name, const char *owner) {
 
 static void clear_art(void) {
     g_clear_pointer(&art_surf, cairo_surface_destroy);
-    tint[0] = tint[1] = 0.09; tint[2] = 0.11;
-    accent[0] = accent[1] = 0.85; accent[2] = 0.9;
+    art_tint[0] = art_tint[1] = 0.09; art_tint[2] = 0.11;
+    art_accent[0] = art_accent[1] = 0.85; art_accent[2] = 0.9;
+    colours_apply();
 }
 
 static void set_art(GBytes *bytes) {
@@ -2350,9 +2590,10 @@ static void set_art(GBytes *bytes) {
     double peak = MAX(sum[0], MAX(sum[1], sum[2])) / total;
     for (int c = 0; c < 3 && peak > 1; c++) {
         double v = sum[c] / total / peak; /* hue at full brightness */
-        tint[c] = 0.05 + 0.2 * v;         /* dark, so white text stays readable */
-        accent[c] = 0.35 + 0.65 * v;
+        art_tint[c] = 0.05 + 0.2 * v;         /* dark, so white text stays readable */
+        art_accent[c] = 0.35 + 0.65 * v;
     }
+    colours_apply();
     redraw();
 }
 
@@ -2683,6 +2924,7 @@ static void receive_selection(XSelectionEvent *e) {
         if (editing && type == A_UTF8 && fmt == 8 && g_utf8_validate((char *)d, n, NULL)) {
             g_autofree char *p = g_strdup((char *)d);
             note_append(g_strdelimit(p, "\n\r\t", ' '));
+            box_update();
             redraw();
         }
     } else if (e->target == A_TARGETS && type == XA_ATOM && fmt == 32) {
@@ -2725,6 +2967,7 @@ static gboolean do_collapse(gpointer u) {
     (void)u;
     hover_id = 0;
     expanded = FALSE;
+    if (tab == TAB_QR) qr_close();
     cancel(&tick_id);
     retarget();
     alert_next();
@@ -2734,7 +2977,7 @@ static void hover(gboolean in) {
     inside = in;
     cancel(&hover_id);
     if (alert_on) alert_timer(); /* stays up while the mouse is on it */
-    else if (in != expanded && !editing)
+    else if (in != expanded && !editing && !(expanded && tab == TAB_QR))
         hover_id = g_timeout_add(in ? EXPAND_DELAY : COLLAPSE_DELAY, in ? do_expand : do_collapse, NULL);
     redraw();
 }
@@ -2757,6 +3000,9 @@ static void note_stop(void) { /* keeps the draft */
     editing = FALSE;
     if (note_is_guess) { g_string_assign(note, stash ? stash : ""); g_clear_pointer(&stash, g_free); }
     note_is_guess = FALSE;
+    g_clear_pointer(&programs, g_ptr_array_unref);
+    box_set(B_NOTE, NULL, NULL);
+    malloc_trim(0);
     cancel(&note_id);
     XUngrabKeyboard(dpy, CurrentTime);
     XUngrabPointer(dpy, CurrentTime);
@@ -2777,6 +3023,130 @@ static void note_touch(void) {
     note_id = g_timeout_add_seconds(NOTE_IDLE, note_idle, NULL);
 }
 
+static void program_free(gpointer p) {
+    Program *q = p;
+    g_free(q->name); g_free(q->low); g_free(q->path);
+    g_free(q);
+}
+
+/* Reads the apps menu when you start typing; forgotten again when you stop. */
+static void programs_load(void) {
+    g_autoptr(GPtrArray) dirs = g_ptr_array_new_with_free_func(g_free);
+    g_autoptr(GHashTable) ids = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    g_ptr_array_add(dirs, g_build_filename(g_get_user_data_dir(), "applications", NULL));
+    for (const char *const *d = g_get_system_data_dirs(); *d; d++)
+        g_ptr_array_add(dirs, g_build_filename(*d, "applications", NULL));
+    programs = g_ptr_array_new_with_free_func(program_free);
+    for (guint i = 0; i < dirs->len; i++) {
+        GDir *d = g_dir_open(dirs->pdata[i], 0, NULL);
+        for (const char *n; d && (n = g_dir_read_name(d));) {
+            if (!g_str_has_suffix(n, ".desktop") || !g_hash_table_add(ids, g_strdup(n))) continue;
+            g_autofree char *path = g_build_filename(dirs->pdata[i], n, NULL);
+            g_autoptr(GKeyFile) kf = g_key_file_new();
+            if (!g_key_file_load_from_file(kf, path, G_KEY_FILE_NONE, NULL) ||
+                g_key_file_get_boolean(kf, "Desktop Entry", "NoDisplay", NULL) ||
+                g_key_file_get_boolean(kf, "Desktop Entry", "Hidden", NULL)) continue;
+            char *name = g_key_file_get_string(kf, "Desktop Entry", "Name", NULL);
+            if (!name) continue;
+            Program *p = g_new0(Program, 1);
+            p->name = name;
+            p->low = g_utf8_casefold(name, -1);
+            p->path = g_steal_pointer(&path);
+            g_ptr_array_add(programs, p);
+        }
+        if (d) g_dir_close(d);
+    }
+}
+
+/* The whole text has to match the start of the app's name, or of a word in it. */
+static Program *program_find(const char *text) {
+    g_autofree char *low = g_utf8_casefold(text, -1);
+    Program *best = NULL;
+    int best_score = 0;
+    if (g_utf8_strlen(low, -1) < 2) return NULL;
+    for (guint i = 0; programs && i < programs->len; i++) {
+        Program *p = programs->pdata[i];
+        char *at = strstr(p->low, low);
+        int score = !strcmp(p->low, low) ? 3 : at == p->low ? 2 : 0;
+        for (; at && !score; at = strstr(at + 1, low)) score = at[-1] == ' ';
+        if (score > best_score || (score && score == best_score && strlen(p->low) < strlen(best->low))) {
+            best = p;
+            best_score = score;
+        }
+    }
+    return best;
+}
+
+static void box_set(int kind, char *label, const char *arg) { /* takes label */
+    g_free(box_label);
+    g_free(box_arg);
+    box = kind;
+    box_label = label;
+    box_arg = g_strdup(arg);
+}
+
+static gboolean note_birthday(const char *s, gboolean save);
+
+static void box_update(void) {
+    g_autofree char *t = g_strstrip(g_strdup(note->str)), *low = g_utf8_strdown(t, -1);
+    Program *p;
+    char unit[8] = "", *end;
+    if (!*t) { box_set(B_NOTE, NULL, NULL); return; }
+    if (g_str_has_prefix(low, "note ")) { box_set(B_NOTE, g_strdup("save note"), NULL); return; }
+    if (note_birthday(t, FALSE)) { box_set(B_BIRTHDAY, g_strdup("remember your birthday"), NULL); return; }
+    if (calc(t, &box_value)) {
+        char num[40];
+        g_ascii_formatd(num, sizeof num, "%.12g", box_value);
+        box_set(B_CALC, g_strdup_printf("copy %s", num), num);
+        return;
+    }
+    long n = strtol(low, &end, 10); /* 25m, 25 min, 1h */
+    if (end > low && n > 0 && sscanf(end, " %7[a-z]", unit) == 1 && !strchr(g_strchug(end), ' ')) {
+        gboolean hours = !strcmp(unit, "h") || !strcmp(unit, "hr") || !strcmp(unit, "hour") || !strcmp(unit, "hours");
+        gboolean mins = !strcmp(unit, "m") || !strcmp(unit, "min") || !strcmp(unit, "mins") || !strcmp(unit, "minutes");
+        if ((hours || mins) && n <= 600 && n * (hours ? 60 : 1) <= 600) {
+            box_value = n * (hours ? 60 : 1);
+            box_set(B_TIMER, g_strdup_printf("focus for %d minutes", (int)box_value), NULL);
+            return;
+        }
+    }
+    gboolean un = g_str_has_prefix(low, "unblock ");
+    if (un || g_str_has_prefix(low, "block ")) {
+        const char *word = low + (un ? 8 : 6);
+        if (strlen(word) >= 3 && !strchr(word, ' ')) {
+            box_set(un ? B_UNBLOCK : B_BLOCK, g_strdup_printf(un ? "allow %s while focusing"
+                    : "guard against %s", word), word);
+            return;
+        }
+    }
+    if ((p = program_find(t))) { box_set(B_APP, g_strdup_printf("open %s", p->name), p->path); return; }
+    box_set(B_NOTE, g_strdup("save note"), NULL);
+}
+
+static void box_run(void) {
+    if (box == B_BIRTHDAY) note_birthday(note->str, TRUE);
+    if (box == B_CALC) {
+        copy_text(box_arg, CurrentTime);
+        show_toast(g_strdup_printf("%s copied", box_arg), 3000);
+    }
+    if (box == B_TIMER) {
+        focus_mins = box_value;
+        focus_start(F_WORK);
+        show_toast(g_strdup_printf("Focusing for %d minutes", focus_mins), 2500);
+    }
+    if (box == B_BLOCK || box == B_UNBLOCK) {
+        distraction_set(box_arg, box == B_BLOCK);
+        show_toast(g_strdup_printf(box == B_BLOCK ? "I'll watch out for %s" : "%s is fine now", box_arg), 2500);
+    }
+    if (box == B_APP) {
+        char *argv[] = {"gio", "launch", box_arg, NULL};
+        g_spawn_async(g_get_home_dir(), argv, child_env, G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL |
+                      G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, NULL, NULL);
+        show_toast(g_strdup_printf("O%s", box_label + 1), 2000);
+    }
+    g_string_truncate(note, 0);
+}
+
 static void note_start(Time t) {
     if (editing) return;
     /* The pill never takes window focus, so borrow the keyboard while typing. */
@@ -2793,6 +3163,8 @@ static void note_start(Time t) {
     editing = TRUE;
     note_is_guess = guessing;
     if (guessing) { g_free(stash); stash = g_strdup(note->str); g_string_truncate(note, 0); }
+    if (!note_is_guess) programs_load();
+    box_update();
     note_touch();
 }
 
@@ -2805,7 +3177,7 @@ static void note_append(const char *s) {
 }
 
 /* "birthday 14 march" or "birthday march 14" in the note box */
-static gboolean note_birthday(const char *s) {
+static gboolean note_birthday(const char *s, gboolean save) {
     static const char *months[] = {"jan", "feb", "mar", "apr", "may", "jun",
                                    "jul", "aug", "sep", "oct", "nov", "dec"};
     g_autofree char *low = g_ascii_strdown(s, -1);
@@ -2817,6 +3189,7 @@ static gboolean note_birthday(const char *s) {
         else for (int m = 0; m < 12; m++) if (g_str_has_prefix(w[i], months[m])) month = m + 1;
     }
     if (day < 1 || day > 31 || !month) return FALSE;
+    if (!save) return TRUE;
     opt[S_BIRTHDAY] = month * 100 + day;
     settings_save();
     show_toast(g_strdup("I'll wear my party hat that day"), 2500);
@@ -2838,9 +3211,11 @@ static void note_save(void) {
         if (right) guess_end(TRUE);
         return;
     }
-    if (note_birthday(note->str)) {
-        g_string_truncate(note, 0);
+    box_update();
+    if (box != B_NOTE) {
+        box_run();
     } else if (note->len) {
+        if (!g_ascii_strncasecmp(note->str, "note ", 5)) g_string_erase(note, 0, 5);
         g_autofree char *path = notes_path();
         g_autoptr(GDateTime) now = g_date_time_new_now_local();
         g_autofree char *when = g_date_time_format(now, "%Y-%m-%d %H:%M");
@@ -2870,7 +3245,7 @@ static void note_key(XKeyEvent *e) {
     buf[MAX(n, 0)] = 0;
     note_touch();
     if (k == XK_Return || k == XK_KP_Enter) note_save();
-    else if (k == XK_Escape) note_stop();
+    else if (k == XK_Escape || (k == XK_space && e->state & ControlMask && e->state & Mod1Mask)) note_stop();
     else if (k == XK_BackSpace) {
         if (note->len) g_string_truncate(note, g_utf8_prev_char(note->str + note->len) - note->str);
     } else if (e->state & ControlMask) {
@@ -2879,6 +3254,7 @@ static void note_key(XKeyEvent *e) {
     } else if (!(e->state & Mod1Mask) && g_utf8_validate(buf, -1, NULL)) {
         note_append(buf);
     }
+    if (editing) box_update();
     redraw();
 }
 
@@ -2937,6 +3313,247 @@ static void shelf_open(int row, Time t) {
     g_autofree char *first = g_strndup(it->data, strcspn(it->data, "\r\n"));
     if (g_str_has_prefix(first, "file://") || g_str_has_prefix(first, "http://") ||
         g_str_has_prefix(first, "https://")) launch("xdg-open", first);
+}
+
+/* ---------- things to do with a shelf item ---------- */
+static gboolean has_ext(const char *path, const char *exts) { /* ".a.b.c." */
+    const char *dot = strrchr(path, '.');
+    if (!dot || strchr(dot, '/')) return FALSE;
+    g_autofree char *low = g_ascii_strdown(dot, -1), *want = g_strconcat(low, ".", NULL);
+    return strstr(exts, want) != NULL;
+}
+
+static GStrv item_paths(const Item *it) { /* local files only */
+    GPtrArray *out_paths = g_ptr_array_new();
+    g_auto(GStrv) uris = g_strsplit(it->uris ? it->data : "", "\r\n", -1);
+    for (int i = 0; uris[i]; i++) {
+        char *path = *uris[i] ? g_filename_from_uri(uris[i], NULL, NULL) : NULL;
+        if (path) g_ptr_array_add(out_paths, path);
+    }
+    g_ptr_array_add(out_paths, NULL);
+    return (GStrv)g_ptr_array_free(out_paths, FALSE);
+}
+
+static void deed_add(Deed d, const char *label) {
+    deeds[deed_count].deed = d;
+    g_strlcpy(deeds[deed_count++].label, label, sizeof deeds[0].label);
+}
+
+static void deeds_open(int row) {
+    Item *it = shelf->pdata[row];
+    g_strfreev(deed_paths);
+    g_strfreev(deed_pdfs);
+    g_free(deed_text);
+    g_free(deed_title);
+    deed_paths = item_paths(it);
+    deed_title = g_strdup(it->label);
+    deed_text = *deed_paths ? NULL : g_strchomp(g_strdup(it->data));
+    deed_count = 0;
+
+    int n = g_strv_length(deed_paths), images = 0, pdfs = 0, dirs = 0;
+    gboolean all_jpg = TRUE, all_png = TRUE;
+    for (int i = 0; i < n; i++) {
+        dirs += g_file_test(deed_paths[i], G_FILE_TEST_IS_DIR);
+        images += has_ext(deed_paths[i], ".jpg.jpeg.png.webp.heic.gif.bmp.tif.tiff.");
+        pdfs += has_ext(deed_paths[i], ".pdf.");
+        all_jpg &= has_ext(deed_paths[i], ".jpg.jpeg.");
+        all_png &= has_ext(deed_paths[i], ".png.");
+    }
+    GPtrArray *all = g_ptr_array_new(); /* every PDF on the shelf, oldest first */
+    for (int i = shelf->len - 1; pdfs && i >= 0; i--) {
+        g_auto(GStrv) p = item_paths(shelf->pdata[i]);
+        for (int j = 0; p[j]; j++) if (has_ext(p[j], ".pdf.")) g_ptr_array_add(all, g_strdup(p[j]));
+    }
+    int pdf_total = all->len;
+    g_ptr_array_add(all, NULL);
+    deed_pdfs = (GStrv)g_ptr_array_free(all, FALSE);
+
+    if (!dirs) deed_add(DO_PHONE, "Send to phone");
+    if (n && images == n) {
+        deed_add(DO_SHRINK, "Make smaller");
+        if (!all_jpg) deed_add(DO_JPG, "Convert to JPG");
+        if (!all_png) deed_add(DO_PNG, "Convert to PNG");
+    }
+    if (pdf_total > 1) {
+        g_autofree char *l = g_strdup_printf("Merge the %d PDFs on the shelf", pdf_total);
+        deed_add(DO_MERGE, l);
+    }
+    if (n) deed_add(DO_ZIP, "Zip it up");
+    tab_before = TAB_SHELF;
+    tab_open(TAB_ACTIONS);
+}
+
+static gboolean phone_got_it(gpointer u) {
+    (void)u;
+    mood_set(M_HAPPY, 3000);
+    show_toast(g_strdup("Your phone has it"), 3000);
+    return G_SOURCE_REMOVE;
+}
+
+static void qr_close(void) {
+    cancel(&qr_id);
+    share_stop();
+    tab = TAB_SHELF;
+    tab_fix();
+}
+static gboolean qr_timeout(gpointer u) {
+    (void)u;
+    qr_id = 0;
+    if (tab != TAB_QR) return G_SOURCE_REMOVE;
+    qr_close();
+    retarget();
+    pointer_check();
+    return G_SOURCE_REMOVE;
+}
+
+static void phone_send(void) {
+    gboolean link = deed_text && (g_str_has_prefix(deed_text, "http://") || g_str_has_prefix(deed_text, "https://"));
+    if (!link || !qr_encode(deed_text, qr)) { /* a short link needs no server at all */
+        g_autofree char *url = share_start(deed_paths, deed_text, phone_got_it);
+        if (!url || !qr_encode(url, qr)) {
+            share_stop();
+            show_toast(g_strdup("Connect to Wi-Fi first"), 3000);
+            return;
+        }
+        const char *test = g_getenv("HOVERPILL_TEST_URL");
+        if (test) g_file_set_contents(test, url, -1, NULL);
+    }
+    tab_open(TAB_QR);
+    cancel(&qr_id);
+    qr_id = g_timeout_add_seconds(QR_TIME, qr_timeout, NULL);
+}
+
+/* One helper program at a time. It reads and writes open files, so odd names can't confuse it. */
+typedef struct {
+    Deed deed;
+    GStrv in;
+    int at;
+    char *path;                /* being made now */
+    GString *made;             /* as a uri list */
+    goffset before, after;
+} Job;
+
+static int output_open(const char *dir, const char *stem, const char *ext, char **path) {
+    for (int i = 1; i < 100; i++) { /* never over an existing file */
+        g_autofree char *num = i > 1 ? g_strdup_printf("-%d", i) : g_strdup("");
+        g_autofree char *name = g_strconcat(stem, num, ext, NULL);
+        *path = g_build_filename(dir, name, NULL);
+        int fd = open(*path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        if (fd >= 0 || errno != EEXIST) return fd;
+        g_clear_pointer(path, g_free);
+    }
+    return -1;
+}
+
+static void job_next(Job *j);
+
+static void job_end(Job *j, char *message) { /* takes both */
+    working = FALSE;
+    if (j->made->len) {
+        if (shelf->len >= MAX_ROWS) g_ptr_array_set_size(shelf, MAX_ROWS - 1);
+        shelf_add(j->made->str, TRUE);
+        mood_set(M_HAPPY, 2500);
+    } else {
+        mood_set(M_FAINT, 2500);
+    }
+    show_toast(message, 4000);
+    g_strfreev(j->in);
+    g_free(j->path);
+    g_string_free(j->made, TRUE);
+    g_free(j);
+    retarget();
+    redraw();
+}
+
+static void job_done(GObject *src, GAsyncResult *res, gpointer p) {
+    Job *j = p;
+    GStatBuf st = {0};
+    gboolean ok = g_subprocess_wait_check_finish(G_SUBPROCESS(src), res, NULL) &&
+                  !g_stat(j->path, &st) && st.st_size > 0;
+    if (!ok) {
+        g_unlink(j->path); /* only ever the file made for this job */
+        job_end(j, g_strdup("That didn't work, sorry"));
+        return;
+    }
+    g_autofree char *uri = g_filename_to_uri(j->path, NULL, NULL);
+    g_string_append_printf(j->made, "%s\n", uri);
+    j->after += st.st_size;
+    job_next(j);
+}
+
+static void job_next(Job *j) {
+    gboolean each = j->deed == DO_SHRINK || j->deed == DO_JPG || j->deed == DO_PNG;
+    if (j->at > 0 && (!each || !j->in[j->at])) {
+        g_autofree char *base = g_filename_display_basename(j->path);
+        g_autofree char *a = g_format_size(j->before), *b = g_format_size(j->after);
+        job_end(j, j->deed == DO_SHRINK ? g_strdup_printf("%s is now %s", a, b)
+                                        : g_strdup_printf("Made %s", base));
+        return;
+    }
+    const char *in = j->in[j->at++];
+    g_autofree char *dir = g_path_get_dirname(in), *base = g_path_get_basename(in);
+    g_autofree char *stem = g_strdup(base);
+    gboolean folder = g_file_test(in, G_FILE_TEST_IS_DIR);
+    char *dot = strrchr(stem, '.');
+    if (dot && dot > stem && !folder) *dot = 0;
+    gboolean png = j->deed == DO_PNG || (j->deed == DO_SHRINK && has_ext(in, ".png."));
+    GStatBuf st;
+    if (g_stat(in, &st)) { job_end(j, g_strdup_printf("Can't find %s any more", base)); return; }
+    j->before += st.st_size;
+
+    g_clear_pointer(&j->path, g_free);
+    g_autofree char *small = g_strconcat(stem, "-small", NULL);
+    int fd = j->deed == DO_ZIP ? output_open(dir, j->in[1] ? "files" : stem, ".zip", &j->path)
+           : j->deed == DO_MERGE ? output_open(dir, "merged", ".pdf", &j->path)
+           : output_open(dir, j->deed == DO_SHRINK ? small : stem, png ? ".png" : ".jpg", &j->path);
+    if (fd < 0) { job_end(j, g_strdup("Can't write in that folder")); return; }
+
+    g_autoptr(GSubprocessLauncher) l = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDERR_SILENCE);
+    g_autoptr(GPtrArray) argv = g_ptr_array_new_with_free_func(g_free);
+#define ARG(x) g_ptr_array_add(argv, g_strdup(x))
+    g_subprocess_launcher_set_environ(l, child_env);
+    if (each) {
+        g_subprocess_launcher_set_stdin_file_path(l, in);
+        ARG("convert"); ARG("-[0]"); ARG("-auto-orient");
+        if (j->deed == DO_SHRINK) { ARG("-resize"); ARG("1600x1600>"); ARG("-strip"); }
+        if (!png) { ARG("-background"); ARG("white"); ARG("-flatten"); ARG("-quality"); ARG("82"); }
+        ARG(png ? "png:-" : "jpg:-");
+    } else if (j->deed == DO_ZIP) {
+        ARG("zip"); ARG("-q");
+        if (j->in[1] || !folder) ARG("-j");
+        else { ARG("-r"); ARG("-y"); g_subprocess_launcher_set_cwd(l, dir); }
+        ARG("-");
+        if (folder && !j->in[1]) g_ptr_array_add(argv, g_strconcat("./", base, NULL));
+        else for (int i = 0; j->in[i]; i++) ARG(j->in[i]);
+    } else {
+        ARG("pdfunite");
+        for (int i = 0; j->in[i]; i++) ARG(j->in[i]);
+        ARG(j->path);
+    }
+#undef ARG
+    g_ptr_array_add(argv, NULL);
+    if (j->deed == DO_MERGE) close(fd);
+    else g_subprocess_launcher_take_stdout_fd(l, fd);
+    g_autoptr(GSubprocess) sp = g_subprocess_launcher_spawnv(l, (const char *const *)argv->pdata, NULL);
+    if (sp) { g_subprocess_wait_check_async(sp, NULL, job_done, j); return; }
+    g_unlink(j->path);
+    job_end(j, g_strdup_printf("Needs the %s program", (char *)argv->pdata[0]));
+}
+
+static void deed_do(int i) {
+    Deed d = deeds[i].deed;
+    if (d == DO_PHONE) { phone_send(); return; }
+    if (working) { show_toast(g_strdup("Still chewing on the last one"), 2000); return; }
+    Job *j = g_new0(Job, 1);
+    j->deed = d;
+    j->in = g_strdupv(d == DO_MERGE ? deed_pdfs : deed_paths);
+    j->made = g_string_new(NULL);
+    working = TRUE;
+    mood_at = g_get_monotonic_time();
+    wake();
+    tab_open(TAB_SHELF);
+    show_toast(g_strdup("Chewing…"), 2000);
+    job_next(j);
 }
 
 static void drag_send(Window to, Atom type, long l1, long l2, long l3, long l4) {
@@ -3333,12 +3950,15 @@ static void setting_click(int i) {
     if (i == S_DOWNLOADS) downloads_watch(opt[i]);
     if (i == S_HOGS) hogs_watch(opt[i]);
     if (i == S_SIZE) size_apply();
+    if (i == S_SKIN) colours_apply();
+    if (i == S_KEY) key_grab(opt[i]);
+    if (i == S_GUARD) guard_check();
     settings_save();
     retarget();
 }
 
 static void tab_open(int t) {
-    if (t == TAB_SETTINGS && tab != TAB_SETTINGS) tab_before = tab;
+    if (t == TAB_SETTINGS && tab != TAB_SETTINGS) tab_before = tab == TAB_ACTIONS ? TAB_SHELF : tab;
     tab = t;
     tab_fix();
     stop_pid = 0;
@@ -3373,8 +3993,13 @@ static void on_click(Hit h, Time t) {
     case HIT_CLEAR: g_ptr_array_set_size(hist, 0); retarget(); break;
     case HIT_ROW: copy_text(row_text(h.row), t); break;
     case HIT_TAB: tab_open(h.row); break;
-    case HIT_GEAR: tab_open(tab == TAB_SETTINGS ? tab_before : TAB_SETTINGS); break;
-    case HIT_DONE: tab_open(tab_before); break;
+    case HIT_GEAR:
+        if (tab == TAB_QR) qr_close();
+        tab_open(tab == TAB_SETTINGS ? tab_before : TAB_SETTINGS); break;
+    case HIT_DONE:
+        if (tab == TAB_QR) { cancel(&qr_id); share_stop(); tab_before = TAB_SHELF; }
+        tab_open(tab_before);
+        break;
     case HIT_SET: setting_click(h.row); break;
     case HIT_TIMER: focus_toggle(); break;
     case HIT_REVEAL: guess_end(FALSE); break;
@@ -3386,6 +4011,8 @@ static void on_click(Hit h, Time t) {
         else turn_off();
         break;
     case HIT_SHELF: shelf_open(h.row, t); break;
+    case HIT_MORE: deeds_open(h.row); break;
+    case HIT_DEED: deed_do(h.row); break;
     case HIT_UNSHELF:
         if (shelf->pdata[h.row] != out) g_ptr_array_remove_index(shelf, h.row);
         retarget();
@@ -3400,6 +4027,32 @@ static void on_click(Hit h, Time t) {
     case HIT_STOP: port_stop(h.row); break;
     case HIT_PIN: toggle_pin(h.row); break;
     }
+    redraw();
+}
+
+/* ---------- keyboard shortcut ---------- */
+static gboolean x_failed;
+
+static void key_grab(gboolean on) {
+    KeyCode space = XKeysymToKeycode(dpy, XK_space);
+    unsigned locks[] = {0, LockMask, Mod2Mask, LockMask | Mod2Mask}; /* caps and num lock */
+    x_failed = FALSE;
+    for (int i = 0; i < 4; i++)
+        if (on) XGrabKey(dpy, space, ControlMask | Mod1Mask | locks[i], root, False, GrabModeAsync, GrabModeAsync);
+        else XUngrabKey(dpy, space, ControlMask | Mod1Mask | locks[i], root);
+    XSync(dpy, False);
+    if (on && x_failed) show_toast(g_strdup("Ctrl+Alt+Space is already taken"), 4000);
+}
+
+static void box_open(Time t) {
+    if (hidden || !opt[S_NOTES] || editing || pressed) return;
+    if (alert_on) alert_dismiss();
+    if (flying || homing || home_id) fx_stop();
+    if (tab == TAB_QR) tab_open(TAB_SHELF);
+    huff_until = 0;
+    cancel(&hover_id);
+    if (!expanded) do_expand(NULL);
+    if (expanded) note_start(t);
     redraw();
 }
 
@@ -3421,6 +4074,7 @@ static void check_fullscreen(void) {
                                 &d) == Success && d)
         for (unsigned long i = 0; i < n; i++) full |= ((Atom *)d)[i] == A_FULLSCREEN;
     if (d) XFree(d);
+    if (glaring) full = FALSE;
     full |= scanning;
     if (full == hidden) return;
     hidden = full;
@@ -3438,6 +4092,29 @@ static void check_fullscreen(void) {
         alert_timer();
         alert_next();
     }
+}
+
+/* Rubbing the mouse back and forth over the face. */
+static void tickle(int x, int y) {
+    double vx, vy, vw, vh;
+    visible_rect(&vx, &vy, &vw, &vh);
+    gint64 now = g_get_monotonic_time();
+    double fx = vx + vw - (expanded ? 88 : 22), fy = vy + (expanded ? 13 : vh / 2);
+    if (!fun || alert_on || hypot(x - fx, y - fy) > 24) { wiggles = 0; wiggle_x = x; return; }
+    if (abs(x - wiggle_x) < 4) return;
+    int dir = x > wiggle_x ? 1 : -1;
+    if (dir != wiggle_dir) {
+        wiggles = now - wiggled_at < 400000 ? wiggles + 1 : 1;
+        wiggled_at = now;
+        wiggle_dir = dir;
+    }
+    wiggle_x = x;
+    if (wiggles < 5) return;
+    static const char *giggles[] = {"hehehe", "stop it!", "that tickles", "hahaha", "noooo hehe"};
+    if (mood != M_GIGGLE) show_toast(g_strdup(giggles[g_random_int_range(0, 5)]), 1500);
+    mood_set(M_GIGGLE, 1500);
+    wobble(wiggle_dir * 7);
+    wiggles = 2;
 }
 
 /* Speed over the last moments of a drag. Holding still before letting go is not a throw. */
@@ -3521,6 +4198,7 @@ static void on_event(XEvent *e) {
                 update_input_shape();
             }
         }
+        else tickle(mouse_x, mouse_y);
         if (expanded || dragging) redraw();
         break;
     case ButtonPress:
@@ -3581,7 +4259,10 @@ static void on_event(XEvent *e) {
         pointer_check(); /* it may have ended up outside while the button was down */
         break;
     case MappingNotify: XRefreshKeyboardMapping(&e->xmapping); break; /* layout changed */
-    case KeyPress: if (editing) note_key(&e->xkey); break;
+    case KeyPress:
+        if (editing) note_key(&e->xkey);
+        else if (e->xkey.window == root) box_open(e->xkey.time);
+        break;
     case SelectionRequest: serve_selection(&e->xselectionrequest); break;
     case SelectionNotify: receive_selection(&e->xselection); break;
     case SelectionClear:
@@ -3590,6 +4271,8 @@ static void on_event(XEvent *e) {
     case ClientMessage: drag_message(&e->xclient); break;
     case PropertyNotify:
         if (e->xproperty.atom == A_ACTIVE || e->xproperty.atom == A_STATE) check_fullscreen();
+        if (e->xproperty.atom == A_ACTIVE || e->xproperty.atom == A_WMNAME ||
+            e->xproperty.atom == XA_WM_NAME) guard_check();
         break;
     }
 }
@@ -3613,7 +4296,7 @@ static gboolean x_dispatch(GSource *s, GSourceFunc f, gpointer u) {
 static GSourceFuncs x_funcs = {.prepare = x_prepare, .check = x_check, .dispatch = x_dispatch};
 
 /* Other apps' windows can vanish while we look at them; that's fine. */
-static int x_error(Display *d, XErrorEvent *e) { (void)d; (void)e; return 0; }
+static int x_error(Display *d, XErrorEvent *e) { (void)d; (void)e; x_failed = TRUE; return 0; }
 
 static void x_init(void) {
     int err;
@@ -3633,7 +4316,7 @@ static void x_init(void) {
 #define ATOM(n) XInternAtom(dpy, n, False)
     A_CLIPBOARD = ATOM("CLIPBOARD"); A_TARGETS = ATOM("TARGETS"); A_UTF8 = ATOM("UTF8_STRING");
     A_TEXT_UTF8 = ATOM("text/plain;charset=utf-8"); A_PROP = ATOM("HOVERPILL_SEL");
-    A_NOTE = ATOM("HOVERPILL_NOTE");
+    A_NOTE = ATOM("HOVERPILL_NOTE"); A_WMNAME = ATOM("_NET_WM_NAME");
     D_AWARE = ATOM("XdndAware"); D_ENTER = ATOM("XdndEnter"); D_POSITION = ATOM("XdndPosition");
     D_STATUS = ATOM("XdndStatus"); D_LEAVE = ATOM("XdndLeave"); D_DROP = ATOM("XdndDrop");
     D_FINISHED = ATOM("XdndFinished"); D_SELECTION = ATOM("XdndSelection");
@@ -3676,9 +4359,10 @@ int main(int argc, char **argv) {
     if (argc == 5 && !strcmp(argv[1], "--done")) return send_done(argv + 2);
     const char *cmd = argc == 2 ? argv[1] : "";
     if (!strcmp(cmd, "--off") || !strcmp(cmd, "--toggle")) {
-        gboolean was_on = send_off();
+        gboolean was_on = send_word("off");
         if (was_on || !strcmp(cmd, "--off")) { mark_off(TRUE); return 0; }
     }
+    if (!strcmp(cmd, "--type")) return !send_word("type");
     if (!strcmp(cmd, "--login")) {
         if (is_off()) return 0;
     } else if (!strcmp(cmd, "--on") || !strcmp(cmd, "--toggle")) {
@@ -3686,7 +4370,7 @@ int main(int argc, char **argv) {
         if (daemon(0, 0)) return 1; /* outlive the terminal it was typed in */
     } else if (argc > 1) {
         gboolean v = !strcmp(argv[1], "--version");
-        g_print(v ? "hoverpill " VERSION "\n" : "usage: hoverpill [--on | --off | --toggle | --login | --version]\n");
+        g_print(v ? "hoverpill " VERSION "\n" : "usage: hoverpill [--on | --off | --toggle | --type | --login | --version]\n");
         return !v;
     }
     if (argc == 1) mark_off(FALSE);
@@ -3702,6 +4386,7 @@ int main(int argc, char **argv) {
     hist = g_ptr_array_new_with_free_func(g_free);
     pins = g_ptr_array_new_with_free_func(g_free);
     settings_load();
+    colours_apply();
     tab_fix();
     if (g_getenv("HOVERPILL_TEST_DATE")) test_date = atoi(g_getenv("HOVERPILL_TEST_DATE"));
     if (g_getenv("HOVERPILL_TEST_MOOD")) test_mood = atoi(g_getenv("HOVERPILL_TEST_MOOD"));
@@ -3724,6 +4409,7 @@ int main(int argc, char **argv) {
     downloads_watch(opt[S_DOWNLOADS]);
     hogs_init();
     hogs_watch(opt[S_HOGS]);
+    if (opt[S_KEY]) key_grab(TRUE);
     gaze_start();
     retarget();
     malloc_trim(0);

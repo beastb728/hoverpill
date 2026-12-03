@@ -56,6 +56,11 @@ Click the stopwatch in the panel to start 25 minutes of focus. Scroll on it firs
 the length. The pill's border drains as time passes, then a pop-up offers a break of 5 minutes
 (10 after a session of 50 minutes or more). Click the stopwatch again to stop.
 
+**Focus guard:** if the window you're using is on its list during a focus session, the blob
+glares after 3 seconds, even over a fullscreen video, and stomps about if you stay. It looks for
+words like `youtube` or `reddit` in the window's title and program name. Titles are only checked,
+never stored. The list is in `~/.config/hoverpill/distractions` once you change it.
+
 ## Guess the song
 
 Off until you switch it on in settings. Each new song hides its title and cover for 10
@@ -69,6 +74,8 @@ song starts, naps when things are quiet, sweats when the CPU is busy, faints whe
 fails, and eats what you drop on it.
 
 - **Throw it:** drag and let go while moving. It bounces off the screen edges.
+- **Tickle it:** rub the mouse back and forth over its face.
+- **Colours:** pick slime, lava, galaxy, ocean or candy in settings.
 - **Poke it:** click its face. Five quick pokes and it storms off for a moment.
 - **Confetti:** when a command that took a minute or more works, or one works after a failure.
 - **Outfits:** headphones while music plays, glasses while you focus, a nightcap for naps, a
@@ -85,6 +92,30 @@ you turn it on again. The shelf and copy history are emptied; pins and notes are
 - **On:** open Hoverpill from your apps menu, or `hoverpill --on`
 - **Either:** the apps menu entry and `hoverpill --toggle` switch between the two. Bind
   `hoverpill --toggle` to a key in your keyboard settings for a shortcut.
+
+Hover over a shelf row and click its dots for things to do with it:
+
+- **Send to phone:** shows a QR code to scan on the same Wi-Fi. A small web server runs only
+  while the code is up (5 minutes at most) and only answers that code's random address. It is
+  plain HTTP, so on a network you don't trust, someone could watch what is sent.
+- **Make smaller, convert to JPG or PNG:** for pictures. Smaller also removes location data.
+- **Merge the PDFs on the shelf,** oldest first, and **zip it up.**
+
+Results are new files next to the originals, and land on the shelf. Nothing is overwritten.
+
+## One box
+
+Press Ctrl+Alt+Space, or run `hoverpill --type`, and type. A line below the box says what
+Enter will do:
+
+| Type | To |
+| --- | --- |
+| `(23+2)*47` | Copy the answer |
+| `firefox` | Open an app |
+| `25m` or `1h` | Start a focus timer |
+| `block steam`, `unblock reddit` | Change what the focus guard watches for |
+| `birthday 14 march` | Get a party hat that day |
+| Anything else, or `note ...` | Save a note |
 
 ## Pop-ups
 
@@ -111,7 +142,7 @@ Needs an X11 session (not Wayland), plus `curl` for web album art and `pactl` fo
 ```sh
 sudo apt install build-essential pkg-config libxext-dev libxfixes-dev libxrandr-dev \
   libpango1.0-dev libgdk-pixbuf-2.0-dev curl pulseaudio-utils \
-  tesseract-ocr
+  tesseract-ocr imagemagick poppler-utils zip
 make install     # to ~/.local/bin
 make autostart   # also start it at login
 ```
@@ -127,7 +158,8 @@ Remove with `make uninstall`.
 - The shelf is in memory only. Scanned text goes to the clipboard and its history; the
   picture is never saved.
 - Notes are plain text, in a file only you can read.
-- The only network use is downloading album covers when a player gives a web link.
+- Network use: downloading album covers when a player gives a web link, and serving what you
+  choose to your phone while its QR code is up. Nothing else.
 
 ## Test
 
@@ -142,3 +174,4 @@ Remove with `make uninstall`.
 - [x] 0.5: turn it off and on
 - [x] 0.6: the blob, throwing, wobble, confetti
 - [x] 0.7: settings, focus timer, outfits, guess the song
+- [x] 0.8: send to phone, file actions, one box, focus guard, colours, tickling

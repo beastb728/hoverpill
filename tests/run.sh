@@ -60,6 +60,27 @@ click() { at "$1" "$2"; xdotool click 1; sleep 0.5; }
 put() { printf "$1" | xclip -selection clipboard -i; sleep 0.4; }
 get() { timeout 2 xclip -selection clipboard -o; }
 PINS=$XDG_CONFIG_HOME/hoverpill/pins
+NOTES=$HOME/docs/quick-notes.txt
+D=$HOME/dl
+height() { import -window root -crop 1x300+450+0 +repage -depth 8 txt:- | grep -vcE '#B9C4CF|#000000|^# '; }
+key() { xdotool key --delay 30 "$@"; sleep 0.2; }
+away() { at 100 600; sleep "${1:-1.2}"; }
+POS=$XDG_CONFIG_HOME/hoverpill/position; SET=$XDG_CONFIG_HOME/hoverpill/settings
+where() { xwininfo -name hoverpill | awk '/Absolute upper-left X/{x=$4} /Absolute upper-left Y/{y=$4} END{print x, y}'; }
+pos() { cat "$POS"; }
+frame() { import -window root rgb:- | md5sum; } # near an edge the pill moves inside a still window
+start_at() { echo "$1 $2" > "$POS"; HOVERPILL_TEST_NAP=${3:-60} ./hoverpill 2>> "$OUT/stderr.log" & PILL=$!; sleep 1.2; }
+stop() { kill $PILL; wait $PILL 2>/dev/null; sleep 0.2; }
+row() { click 400 $((168 + $1 * 28)); }
+got() { grep -c "^GOT" "$OUT/drag.log"; }
+drag() { # from x y, to x y; stays held when a fifth argument is given
+    at "$1" "$2"; xdotool mousedown 1; sleep 0.1
+    for i in 1 2 3 4 5 6 7 8; do xdotool mousemove $(($1 + ($3 - $1) * i / 8)) $(($2 + ($4 - $2) * i / 8)); sleep 0.06; done
+    sleep 0.4; [ -n "$5" ] || { xdotool mouseup 1; sleep 0.6; }
+}
+
+# tests/run.sh runs everything; PART=1 or PART=2 runs half. The halves share nothing but the setup.
+if [ "$PART" = 2 ]; then . tests/part2.sh; echo "screenshots: $OUT"; exit $((fails > 0)); fi
 
 # panel is x 280..620, y 8.., rows start at y 154, 28px each
 sleep 1; shot 1-song-change
@@ -86,11 +107,6 @@ printf '\xff\xfe' | xclip -selection clipboard -i; sleep 0.3
 ok "survives invalid text"            'kill -0 $PILL'
 at 100 600; sleep 3
 # --- pop-ups. Card is x 280..620 from y 8; buttons at y 62..88: left ~490, right ~570
-NOTES=$HOME/docs/quick-notes.txt
-D=$HOME/dl
-height() { import -window root -crop 1x300+450+0 +repage -depth 8 txt:- | grep -vcE '#B9C4CF|#000000|^# '; }
-key() { xdotool key --delay 30 "$@"; sleep 0.2; }
-away() { at 100 600; sleep "${1:-1.2}"; }
 
 at 450 20; sleep 1; click 380 110
 xdotool type --delay 25 'buy milk & eggs'; sleep 0.3; shot 9-note
@@ -160,12 +176,6 @@ away
 echo one > "$HOME/docs/one file.txt"; echo two > "$HOME/docs/two.txt"
 NO_AT_BRIDGE=1 GIO_USE_VFS=local python3 tests/drag_app.py "file://$HOME/docs/one%20file.txt" "file://$HOME/docs/two.txt" > "$OUT/drag.log" 2>&1 & DRAG=$!
 sleep 1.5
-drag() { # from x y, to x y; stays held when a fifth argument is given
-    at "$1" "$2"; xdotool mousedown 1; sleep 0.1
-    for i in 1 2 3 4 5 6 7 8; do xdotool mousemove $(($1 + ($3 - $1) * i / 8)) $(($2 + ($4 - $2) * i / 8)); sleep 0.06; done
-    sleep 0.4; [ -n "$5" ] || { xdotool mouseup 1; sleep 0.6; }
-}
-got() { grep -c "^GOT" "$OUT/drag.log"; }
 drag 200 500 450 24 hold; shot 20-drop-here; xdotool mouseup 1; sleep 0.5
 away; drag 100 500 450 24; at 450 20; sleep 2.5; shot 21-shelf
 ok "dropping never deletes the original" '[ $(grep -c SENT "$OUT/drag.log") = 2 ] && ! grep -q DELETE "$OUT/drag.log"'
@@ -233,12 +243,6 @@ sleep 3.5; shot 15-memory
 ok "low memory pops up"               '[ $(import -window root -crop 1x300+450+400 +repage -depth 8 txt:- | grep -vcE "#B9C4CF|#000000|^# ") -gt 70 ]'
 # --- the blob
 kill $PILL; wait $PILL 2>/dev/null; sleep 4
-POS=$XDG_CONFIG_HOME/hoverpill/position; SET=$XDG_CONFIG_HOME/hoverpill/settings
-where() { xwininfo -name hoverpill | awk '/Absolute upper-left X/{x=$4} /Absolute upper-left Y/{y=$4} END{print x, y}'; }
-pos() { cat "$POS"; }
-frame() { import -window root rgb:- | md5sum; } # near an edge the pill moves inside a still window
-start_at() { echo "$1 $2" > "$POS"; HOVERPILL_TEST_NAP=${3:-60} ./hoverpill 2>> "$OUT/stderr.log" & PILL=$!; sleep 1.2; }
-stop() { kill $PILL; wait $PILL 2>/dev/null; sleep 0.2; }
 away 0; start_at 300 100
 sleep 4; at 300 110; xdotool mousedown 1; sleep 0.05
 for x in 330 370 420 480; do xdotool mousemove $x 130; sleep 0.02; done
@@ -267,7 +271,6 @@ away 2; echo '450 668' > "$POS"; stop; start_at 450 668
 
 # --- settings: gear at x 580, y 22; rows from y 154, 28px each
 stop; away 0; start_at 450 8; sleep 3
-row() { click 400 $((168 + $1 * 28)); }
 at 450 20; sleep 1; click 580 22; shot 32-settings
 row 8; away
 echo hi > "$D/quiet.bin"; sleep 1.5
@@ -340,5 +343,6 @@ at $((cx + 152)) $((py + 32 - 184 + 14)); sleep 0.3; shot 25-power
 click $((cx + 152)) $((py + 32 - 184 + 14))
 ok "power button turns it off"        '! up && [ -e "$OFF" ]'
 ok "nothing on stderr"                '[ ! -s "$OUT/stderr.log" ]'
+[ "$PART" = 1 ] || { stop; . tests/part2.sh; }
 echo "screenshots: $OUT"
 exit $((fails > 0))
