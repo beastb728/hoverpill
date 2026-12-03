@@ -231,6 +231,19 @@ hogtest | sleep 8 & # exists but does nothing; any amount of free memory now cou
 HOVERPILL_TEST_POLL=1 HOVERPILL_TEST_LOW_MEM=101 ./hoverpill 2>> "$OUT/stderr.log" & PILL=$!
 sleep 3.5; shot 15-memory
 ok "low memory pops up"               '[ $(import -window root -crop 1x300+450+400 +repage -depth 8 txt:- | grep -vcE "#B9C4CF|#000000|^# ") -gt 70 ]'
+# --- on and off
+up() { xwininfo -name hoverpill >/dev/null 2>&1; }
+OFF=$XDG_CONFIG_HOME/hoverpill/off
+./hoverpill --off; sleep 0.5;         ok "--off quits the program"    '! up && ! kill -0 $PILL 2>/dev/null'
+./hoverpill --login; sleep 0.5;       ok "stays off at login"         '! up && [ -e "$OFF" ]'
+./hoverpill --toggle; sleep 1;        ok "--toggle brings it back"    'up && [ ! -e "$OFF" ]'
+./hoverpill --toggle; sleep 0.5;      ok "--toggle turns it off"      '! up && [ -e "$OFF" ]'
+./hoverpill --on; sleep 1;            ok "--on brings it back"        up
+read -r cx py < "$XDG_CONFIG_HOME/hoverpill/position"
+at $cx $((py + 10)); sleep 1.2        # one pinned row: the panel is 184 tall and opens upwards
+at $((cx + 152)) $((py + 32 - 184 + 14)); sleep 0.3; shot 25-power
+click $((cx + 152)) $((py + 32 - 184 + 14))
+ok "power button turns it off"        '! up && [ -e "$OFF" ]'
 ok "nothing on stderr"                '[ ! -s "$OUT/stderr.log" ]'
 echo "screenshots: $OUT"
 exit $((fails > 0))

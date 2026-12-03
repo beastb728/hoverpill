@@ -160,6 +160,8 @@ static GPtrArray *shelf;
 static Item *press_item;
 static gboolean drop_over;     /* something is being dragged over the pill */
 
+static gboolean off_sure;      /* asked before emptying the shelf */
+
 static gboolean scanning;      /* picking a piece of screen to read */
 
 static char **child_env;       /* our environment before we trimmed it */
@@ -167,7 +169,7 @@ static char **child_env;       /* our environment before we trimmed it */
 enum { HIT_NONE, HIT_CARD, HIT_PREV, HIT_PLAY, HIT_NEXT, HIT_PAUSE, HIT_CLEAR,
        HIT_ROW, HIT_PIN, HIT_NOTE, HIT_NOTES, HIT_ALERT, HIT_BTN,
        HIT_TAB, HIT_APP, HIT_SLIDER, HIT_PORT, HIT_STOP, HIT_SHELF, HIT_UNSHELF,
-       HIT_SCAN };
+       HIT_SCAN, HIT_OFF };
 typedef struct { int kind, row; } Hit;
 
 static void retarget(void);
@@ -364,6 +366,7 @@ static Hit hit_test(int wx, int wy) {
         return (Hit){HIT_ALERT, 0};
     }
     if (openness < 0.6) return (Hit){HIT_CARD, 0};
+    if (y < 22 && x >= PANEL_W - 34) return (Hit){HIT_OFF, 0};
     if (y < 86) {
         if (cur && y >= 22 && y < 58 && x >= PANEL_W - PAD - 90 && x < PANEL_W - PAD)
             return (Hit){HIT_PREV + (int)((x - (PANEL_W - PAD - 90)) / 30), 0};
@@ -567,8 +570,24 @@ static void draw_scan(cairo_t *cr, double cx, double cy, gboolean on) {
     cairo_stroke(cr);
 }
 
+static void draw_power(cairo_t *cr, gboolean on) {
+    double cx = PANEL_W - 18, cy = 14;
+    if (on) {
+        const char *label = off_sure ? "Empties the shelf. Sure?" : "Turn off";
+        text_at(cr, label, F_SMALL, cx - 14 - text_width(label, F_SMALL), cy, 0, 0.9);
+    }
+    cairo_set_source_rgba(cr, 1, 1, 1, on ? 1 : 0.5);
+    cairo_set_line_width(cr, 1.5);
+    cairo_new_path(cr); /* text leaves a current point behind */
+    cairo_arc(cr, cx, cy, 5, -G_PI_2 + 0.65, -G_PI_2 - 0.65 + 2 * G_PI);
+    cairo_stroke(cr);
+    cairo_move_to(cr, cx, cy - 6.5); cairo_line_to(cr, cx, cy - 0.5);
+    cairo_stroke(cr);
+}
+
 static void draw_panel(cairo_t *cr, Hit hot) {
     draw_art(cr, PAD, PAD, ART, 8);
+    draw_power(cr, hot.kind == HIT_OFF);
     double tx = PAD + ART + 12;
     if (cur) {
         int tw = PANEL_W - PAD - 96 - tx;
@@ -883,6 +902,33 @@ static int open_socket(struct sockaddr_un *a) {
     return socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 }
 
+/* ---------- on and off ---------- */
+/* Off means gone: the program quits, and stays off at login until turned on again. */
+static void mark_off(gboolean off) {
+    g_autofree char *path = config_path("off");
+    if (off) save_file("off", "");
+    else unlink(path);
+}
+
+static gboolean is_off(void) {
+    g_autofree char *path = config_path("off");
+    return g_file_test(path, G_FILE_TEST_EXISTS);
+}
+
+static void turn_off(void) {
+    g_autofree char *path = socket_path();
+    mark_off(TRUE);
+    unlink(path);
+    exit(0); /* X drops our windows and grabs */
+}
+
+/* Asks the running pill to quit. FALSE if there is none. */
+static gboolean send_off(void) {
+    struct sockaddr_un a;
+    int fd = open_socket(&a);
+    return fd >= 0 && sendto(fd, "off", 3, 0, (struct sockaddr *)&a, sizeof a) == 3;
+}
+
 /* hoverpill --done STATUS SECONDS COMMAND, called by the shell hook */
 static int send_done(char **argv) {
     struct sockaddr_un a;
@@ -904,6 +950,7 @@ static gboolean on_done(int fd, GIOCondition c, gpointer u) {
     ssize_t n = recv(fd, buf, sizeof buf - 1, 0);
     if (n <= 0) return G_SOURCE_CONTINUE;
     buf[n] = 0;
+    if (!strcmp(buf, "off")) turn_off();
     g_auto(GStrv) f = g_strsplit(buf, "\n", 3);
     if (g_strv_length(f) != 3) return G_SOURCE_CONTINUE;
     int status = atoi(f[0]);
@@ -2495,6 +2542,10 @@ static void on_click(Hit h, Time t) {
         break;
     case HIT_APP: app_mute(h.row); break;
     case HIT_SCAN: scan_start(t); break;
+    case HIT_OFF:
+        if (shelf->len && !off_sure) off_sure = TRUE;
+        else turn_off();
+        break;
     case HIT_SHELF: shelf_open(h.row, t); break;
     case HIT_UNSHELF:
         if (shelf->pdata[h.row] != out) g_ptr_array_remove_index(shelf, h.row);
@@ -2574,6 +2625,7 @@ static void on_event(XEvent *e) {
     case MotionNotify:
         mouse_x = e->xmotion.x; mouse_y = e->xmotion.y;
         if (sliding >= 0) { slide_to(mouse_x); break; }
+        if (off_sure && hit_test(mouse_x, mouse_y).kind != HIT_OFF) off_sure = FALSE;
         if (out_held) { out_motion(e->xmotion.x_root, e->xmotion.y_root, e->xmotion.time); break; }
         if (stop_pid && hit_test(mouse_x, mouse_y).kind != HIT_STOP) stop_pid = 0;
         if (pressed) {
@@ -2734,11 +2786,22 @@ static void x_init(void) {
 
 int main(int argc, char **argv) {
     if (argc == 5 && !strcmp(argv[1], "--done")) return send_done(argv + 2);
-    if (argc > 1) {
+    const char *cmd = argc == 2 ? argv[1] : "";
+    if (!strcmp(cmd, "--off") || !strcmp(cmd, "--toggle")) {
+        gboolean was_on = send_off();
+        if (was_on || !strcmp(cmd, "--off")) { mark_off(TRUE); return 0; }
+    }
+    if (!strcmp(cmd, "--login")) {
+        if (is_off()) return 0;
+    } else if (!strcmp(cmd, "--on") || !strcmp(cmd, "--toggle")) {
+        mark_off(FALSE);
+        if (daemon(0, 0)) return 1; /* outlive the terminal it was typed in */
+    } else if (argc > 1) {
         gboolean v = !strcmp(argv[1], "--version");
-        g_print(v ? "hoverpill " VERSION "\n" : "usage: hoverpill [--version]\n");
+        g_print(v ? "hoverpill " VERSION "\n" : "usage: hoverpill [--on | --off | --toggle | --login | --version]\n");
         return !v;
     }
+    if (argc == 1) mark_off(FALSE);
     setlocale(LC_CTYPE, "");
     XSetLocaleModifiers("@im=none"); /* built-in compose only, no input method server */
     child_env = g_get_environ();

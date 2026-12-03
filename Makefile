@@ -1,7 +1,8 @@
-VERSION = 0.4.0
+VERSION = 0.5.0
 PKGS    = x11 xext xfixes xrandr cairo-xlib pangocairo gdk-pixbuf-2.0 gio-2.0
 CFLAGS ?= -O2 -g
 PREFIX ?= $(HOME)/.local
+MENU = $(HOME)/.local/share/applications/hoverpill.desktop
 AUTOSTART = $(HOME)/.config/autostart/hoverpill.desktop
 
 hoverpill: src/hoverpill.c Makefile
@@ -12,14 +13,16 @@ hoverpill: src/hoverpill.c Makefile
 install: hoverpill
 	install -Dm755 hoverpill $(PREFIX)/bin/hoverpill
 	install -Dm644 shell/hoverpill.bash $(PREFIX)/share/hoverpill/hoverpill.bash
+	mkdir -p $(dir $(MENU))
+	printf '[Desktop Entry]\nType=Application\nName=Hoverpill\nComment=Turn the floating pill on or off\nExec=$(PREFIX)/bin/hoverpill --toggle\nIcon=audio-x-generic\nCategories=Utility;\nKeywords=pill;toggle;\nStartupNotify=false\n' > $(MENU)
 
 # start hoverpill when you log in
 autostart: install
 	mkdir -p $(dir $(AUTOSTART))
-	printf '[Desktop Entry]\nType=Application\nName=hoverpill\nExec=$(PREFIX)/bin/hoverpill\n' > $(AUTOSTART)
+	printf '[Desktop Entry]\nType=Application\nName=hoverpill\nExec=$(PREFIX)/bin/hoverpill --login\n' > $(AUTOSTART)
 
 uninstall:
-	rm -f $(PREFIX)/bin/hoverpill $(PREFIX)/share/hoverpill/hoverpill.bash $(AUTOSTART)
+	rm -f $(PREFIX)/bin/hoverpill $(PREFIX)/share/hoverpill/hoverpill.bash $(MENU) $(AUTOSTART)
 
 clean:
 	rm -f hoverpill

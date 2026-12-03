@@ -44,6 +44,16 @@ the shelf once another app takes it.
 Text from screen works offline and needs `tesseract-ocr`. It reads English unless you change
 the `tesseract` call in the source. Esc or right-click cancels.
 
+## Turning it off and on
+
+Off means the program quits. Nothing keeps running, and it stays off after a restart until
+you turn it on again. The shelf and copy history are emptied; pins and notes are kept.
+
+- **Off:** the power button in the corner of the panel, or `hoverpill --off`
+- **On:** open Hoverpill from your apps menu, or `hoverpill --on`
+- **Either:** the apps menu entry and `hoverpill --toggle` switch between the two. Bind
+  `hoverpill --toggle` to a key in your keyboard settings for a shortcut.
+
 ## Pop-ups
 
 - **Downloads:** a file finishes in your downloads folder, with Open and Folder buttons.
@@ -74,7 +84,7 @@ make install     # to ~/.local/bin
 make autostart   # also start it at login
 ```
 
-Quit with `pkill -x hoverpill`. Remove with `make uninstall`.
+Remove with `make uninstall`.
 
 ## Privacy
 
@@ -97,3 +107,4 @@ Quit with `pkill -x hoverpill`. Remove with `make uninstall`.
 - [x] 0.2: pop-ups for resource hogs, finished commands and downloads; quick note
 - [x] 0.3: port list, app volume mixer
 - [x] 0.4: drop shelf, text from screen
+- [x] 0.5: turn it off and on
