@@ -109,7 +109,7 @@ static const struct { const char *key, *label; int def, values; const char *name
     [S_COMMANDS] = {"commands", "Slow command pop-ups", 1, 2, {0}},
     [S_HOGS] = {"hogs", "Busy app pop-ups", 1, 2, {0}},
     [S_GUARD] = {"guard", "Focus guard", 1, 2, {0}},
-    [S_KEY] = {"key", "Ctrl+Alt+Space to type", 1, 2, {0}},
+    [S_KEY] = {"key", "Shortcut to type", 1, 5, {"Off", "Ctrl+Alt+B", "Ctrl+Alt+J", "Ctrl+Alt+N", "Ctrl+Alt+Space"}},
     [S_SIZE] = {"size", "Size", 1, 3, {"Small", "Normal", "Large"}},
     [S_GLASS] = {"glass", "See-through", 1, 3, {"Less", "Normal", "More"}},
     [S_SKIN] = {"skin", "Colour", 0, 6, {"Album", "Slime", "Lava", "Galaxy", "Ocean", "Candy"}},
@@ -302,7 +302,8 @@ static void qr_close(void);
 static void guard_check(void);
 static void box_update(void);
 static void box_set(int kind, char *label, const char *arg);
-static void key_grab(gboolean on);
+static void key_grab(void);
+static const KeySym shortcuts[] = {NoSymbol, XK_b, XK_j, XK_n, XK_space}; /* as in settings */
 static void check_fullscreen(void);
 static int index_of(GPtrArray *a, const char *s);
 static void wobble(double push);
@@ -3245,7 +3246,7 @@ static void note_key(XKeyEvent *e) {
     buf[MAX(n, 0)] = 0;
     note_touch();
     if (k == XK_Return || k == XK_KP_Enter) note_save();
-    else if (k == XK_Escape || (k == XK_space && e->state & ControlMask && e->state & Mod1Mask)) note_stop();
+    else if (k == XK_Escape || (opt[S_KEY] && XLookupKeysym(e, 0) == shortcuts[opt[S_KEY]] && e->state & ControlMask && e->state & Mod1Mask)) note_stop();
     else if (k == XK_BackSpace) {
         if (note->len) g_string_truncate(note, g_utf8_prev_char(note->str + note->len) - note->str);
     } else if (e->state & ControlMask) {
@@ -3951,7 +3952,7 @@ static void setting_click(int i) {
     if (i == S_HOGS) hogs_watch(opt[i]);
     if (i == S_SIZE) size_apply();
     if (i == S_SKIN) colours_apply();
-    if (i == S_KEY) key_grab(opt[i]);
+    if (i == S_KEY) key_grab();
     if (i == S_GUARD) guard_check();
     settings_save();
     retarget();
@@ -4033,15 +4034,18 @@ static void on_click(Hit h, Time t) {
 /* ---------- keyboard shortcut ---------- */
 static gboolean x_failed;
 
-static void key_grab(gboolean on) {
-    KeyCode space = XKeysymToKeycode(dpy, XK_space);
+static void key_grab(void) { /* swaps whatever shortcut we had for the chosen one */
+    static KeyCode held;
     unsigned locks[] = {0, LockMask, Mod2Mask, LockMask | Mod2Mask}; /* caps and num lock */
-    x_failed = FALSE;
-    for (int i = 0; i < 4; i++)
-        if (on) XGrabKey(dpy, space, ControlMask | Mod1Mask | locks[i], root, False, GrabModeAsync, GrabModeAsync);
-        else XUngrabKey(dpy, space, ControlMask | Mod1Mask | locks[i], root);
+    for (int i = 0; held && i < 4; i++) XUngrabKey(dpy, held, ControlMask | Mod1Mask | locks[i], root);
+    held = opt[S_KEY] ? XKeysymToKeycode(dpy, shortcuts[opt[S_KEY]]) : 0;
     XSync(dpy, False);
-    if (on && x_failed) show_toast(g_strdup("Ctrl+Alt+Space is already taken"), 4000);
+    x_failed = FALSE;
+    for (int i = 0; held && i < 4; i++)
+        XGrabKey(dpy, held, ControlMask | Mod1Mask | locks[i], root, False, GrabModeAsync, GrabModeAsync);
+    XSync(dpy, False);
+    if (held && x_failed)
+        show_toast(g_strdup_printf("Another app uses %s", spec[S_KEY].names[opt[S_KEY]]), 5000);
 }
 
 static void box_open(Time t) {
@@ -4409,7 +4413,7 @@ int main(int argc, char **argv) {
     downloads_watch(opt[S_DOWNLOADS]);
     hogs_init();
     hogs_watch(opt[S_HOGS]);
-    if (opt[S_KEY]) key_grab(TRUE);
+    key_grab();
     gaze_start();
     retarget();
     malloc_trim(0);

@@ -105,7 +105,8 @@ Results are new files next to the originals, and land on the shelf. Nothing is o
 
 ## One box
 
-Press Ctrl+Alt+Space, or run `hoverpill --type`, and type. A line below the box says what
+Press Ctrl+Alt+B, or run `hoverpill --type`, and type. Other shortcuts are in settings, which
+also says if another app already has the one you picked. A line below the box says what
 Enter will do:
 
 | Type | To |

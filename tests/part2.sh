@@ -64,7 +64,7 @@ Name=Zebra Tool
 Exec=touch "$OUT/launched"
 DESK
 start_at 450 8; away 0.2; xclip -selection clipboard -i < /dev/null
-type() { key ctrl+alt+space; sleep 0.6; xdotool type --delay 25 "$1"; sleep 0.2; }
+type() { key ctrl+alt+b; sleep 0.6; xdotool type --delay 25 "$1"; sleep 0.2; }
 type '(23+2)*47'; shot 56-calc; key Return; sleep 0.3
 ok "shortcut opens it, sums are answered" '[ "$(get)" = 1175 ]'
 sleep 1.5;                            ok "it closes again by itself"  '[ $(height) -lt 60 ]'
@@ -74,13 +74,32 @@ type 'note zebra'; key Return; sleep 0.3
 ok "note in front always saves a note" 'grep -q "  zebra$" "$NOTES"'
 type 'ring mum at 5'; key Return; sleep 0.3
 ok "anything else is a note"          'grep -q "  ring mum at 5$" "$NOTES"'
-type 'oops'; key ctrl+alt+space; sleep 1.5
+type 'oops'; key ctrl+alt+b; sleep 1.5
 ok "the shortcut closes it too"       '[ $(height) -lt 60 ] && ! grep -q oops "$NOTES"'
-key ctrl+alt+space; sleep 0.5; key ctrl+u; key Escape; sleep 1
+key ctrl+alt+b; sleep 0.5; key ctrl+u; key Escape; sleep 1
 ./hoverpill --type; sleep 0.6; xdotool type --delay 25 'block xclock'; key Return; sleep 0.3
 ok "block adds to the guard's list"   'grep -qx xclock "$XDG_CONFIG_HOME/hoverpill/distractions" && grep -qx youtube "$XDG_CONFIG_HOME/hoverpill/distractions"'
 type 'unblock xclock'; key Return; sleep 0.3
 ok "unblock takes it off"             '! grep -qx xclock "$XDG_CONFIG_HOME/hoverpill/distractions"'
+
+# a shortcut another app already holds, as Claude's desktop app does with Ctrl+Alt+Space
+stop; cat > "$OUT/hold.c" <<'C'
+#include <X11/Xlib.h>
+#include <X11/keysym.h>
+#include <unistd.h>
+int main(void) {
+    Display *d = XOpenDisplay(NULL);
+    XGrabKey(d, XKeysymToKeycode(d, XK_space), ControlMask | Mod1Mask, DefaultRootWindow(d), False, 1, 1);
+    XSync(d, False);
+    sleep(60);
+}
+C
+gcc "$OUT/hold.c" -o "$OUT/hold" -lX11; "$OUT/hold" & HOLD=$!; sleep 0.3
+echo key=3 > "$SET"; start_at 450 8; sleep 4; at 450 20; sleep 1; click 580 22; click 400 $((168 + 12 * 28)); shot 57-taken
+ok "shortcut choice is saved"         'grep -qx key=4 "$SET"'
+for i in 1 2; do click 400 $((168 + 12 * 28)); done; click 594 141; away; type '6*7'; key Return; sleep 0.3
+ok "back on a free one, it works"     'grep -qx key=1 "$SET" && [ "$(get)" = 42 ]'
+kill $HOLD; sleep 1.5
 
 # --- focus guard
 xclock 2>/dev/null & CLOCK=$!; sleep 0.5; W=$(xdotool search --class xclock | tail -1)
