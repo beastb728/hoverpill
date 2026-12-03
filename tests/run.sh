@@ -1,6 +1,7 @@
 #!/bin/bash
 # End-to-end test in a nested X server with its own D-Bus, config and fake pactl.
 # Needs: Xephyr xinput xdotool xclip imagemagick python3-dbus python3-gi
+#        gir1.2-gtk-3.0 tesseract-ocr
 # Screenshots land in $OUT (a new folder inside it each run; default /tmp).
 cd "$(dirname "$0")/.." || exit 1
 if [ -z "$IN_BUS" ]; then
@@ -101,7 +102,7 @@ ok "escape saves nothing"             '! grep -q oops "$NOTES"'
 ok "escape closes the panel"          '[ $(height) -lt 60 ]'
 put 'pasted bit'; at 450 20; sleep 1; click 380 110; key ctrl+u ctrl+v; key Return
 ok "ctrl+v pastes into a note"        'grep -q "  pasted bit$" "$NOTES"'
-click 602 110;                        ok "notes button opens the file" 'grep -q quick-notes "$OUT/open.log"'
+click 542 110;                        ok "notes button opens the file" 'grep -q quick-notes "$OUT/open.log"'
 away 4
 
 echo data > "$D/report.pdf.crdownload"; sleep 1
@@ -154,6 +155,53 @@ click 594 168; shot 18-stop;          ok "stop asks first"            'kill -0 $
 at 400 168; click 594 168;            ok "moving away forgets the question" 'kill -0 $SRV 2>/dev/null'
 click 594 168;                        ok "second click stops it"      '! kill -0 $SRV 2>/dev/null'
 sleep 1.8; shot 19-no-ports; click 320 141
+# --- shelf: tab at x ~472; rows from y 154. The drag app's cells centre on x 100, 200, 300 at y 500
+away
+echo one > "$HOME/docs/one file.txt"; echo two > "$HOME/docs/two.txt"
+NO_AT_BRIDGE=1 GIO_USE_VFS=local python3 tests/drag_app.py "file://$HOME/docs/one%20file.txt" "file://$HOME/docs/two.txt" > "$OUT/drag.log" 2>&1 & DRAG=$!
+sleep 1.5
+drag() { # from x y, to x y; stays held when a fifth argument is given
+    at "$1" "$2"; xdotool mousedown 1; sleep 0.1
+    for i in 1 2 3 4 5 6 7 8; do xdotool mousemove $(($1 + ($3 - $1) * i / 8)) $(($2 + ($4 - $2) * i / 8)); sleep 0.06; done
+    sleep 0.4; [ -n "$5" ] || { xdotool mouseup 1; sleep 0.6; }
+}
+got() { grep -c "^GOT" "$OUT/drag.log"; }
+drag 200 500 450 24 hold; shot 20-drop-here; xdotool mouseup 1; sleep 0.5
+away; drag 100 500 450 24; at 450 20; sleep 2.5; shot 21-shelf
+ok "dropping never deletes the original" '[ $(grep -c SENT "$OUT/drag.log") = 2 ] && ! grep -q DELETE "$OUT/drag.log"'
+drag 380 168 300 500
+ok "files drag off the shelf"         'grep -q "GOT .*one%20file.txt.*two.txt" "$OUT/drag.log"'
+at 450 20; sleep 2; drag 380 168 700 600
+at 450 20; sleep 1.5
+ok "dropping on nothing keeps the item" '[ $(got) = 1 ] && [ $(height) -gt 120 ]'
+click 380 168;                        ok "click on text copies it"    '[ "$(get)" = "héllo shelf" ]'
+away; at 450 20; sleep 2; drag 380 168 300 500
+ok "text drags off the shelf"         'grep -q "GOT héllo shelf" "$OUT/drag.log"'
+at 450 20; sleep 2; shot 22-shelf-empty
+away; drag 100 500 450 24; away; drag 200 500 450 24; at 450 20; sleep 2.5
+two=$(height); click 596 168; sleep 0.5; one=$(height)
+ok "x removes an item"                '[ $((two - one)) = 28 ]'
+click 596 168
+kill $DRAG; sleep 0.3; at 450 20; sleep 1; click 320 141; away
+
+# --- text from screen: button at x 599, y 110
+convert -size 900x700 xc:'#b9c4cf' -font DejaVu-Sans -pointsize 13 -fill black -annotate +60+440 'Invoice 4821 is due on Friday' \
+    -fill '#202028' -draw 'rectangle 50,500 400,540' -fill '#e8e8e8' -annotate +60+525 'npm install finished' "$OUT/bg.png"
+display -window root "$OUT/bg.png"
+scan() { at 450 20; sleep 1; click 599 110; }
+scan; at 50 420; xdotool mousedown 1; sleep 0.1; xdotool mousemove 200 440; sleep 0.1; xdotool mousemove 330 455; sleep 0.3
+shot 23-scan; xdotool mouseup 1; sleep 3; shot 24-scanned
+ok "reads dark text"                  '[ "$(get)" = "Invoice 4821 is due on Friday" ]'
+scan; at 52 502; xdotool mousedown 1; sleep 0.1; xdotool mousemove 200 520; sleep 0.1; xdotool mousemove 395 538; sleep 0.1
+xdotool mouseup 1; sleep 3
+ok "reads light text on dark"         '[ "$(get)" = "npm install finished" ]'
+veil() { xwininfo -name "hoverpill scan" >/dev/null 2>&1; }
+scan;                                 ok "scan covers the screen"     veil
+key Escape; sleep 0.5
+ok "escape cancels the scan"          '! veil && xwininfo -name hoverpill | grep -q IsViewable'
+scan; at 500 400; xdotool mousedown 1; sleep 0.1; xdotool mousemove 600 480; sleep 0.1; xdotool mouseup 1; sleep 2.5
+ok "empty area leaves clipboard alone" '[ "$(get)" = "npm install finished" ]'
+xsetroot -solid '#b9c4cf'
 away 4
 xdotool mousemove 450 20 mousedown 1; sleep 0.05
 for y in 200 400 600 670; do xdotool mousemove 450 $y; sleep 0.05; done

@@ -79,6 +79,8 @@ static int scr, xfixes_ev, randr_ev;
 static Window root, win, active_win;
 static cairo_surface_t *surf;
 
+static Atom D_AWARE, D_ENTER, D_POSITION, D_STATUS, D_LEAVE, D_DROP, D_FINISHED, D_SELECTION,
+    D_TYPES, D_COPY, A_URIS, A_PLAIN, A_DROPPED;
 static Atom A_NOTE, A_CLIPBOARD, A_TARGETS, A_UTF8, A_TEXT_UTF8, A_PROP, A_PWHINT,
     A_ACTIVE, A_STATE, A_FULLSCREEN, A_WORKAREA;
 
@@ -138,9 +140,9 @@ static guint note_id;
 static XIM xim;
 static XIC xic;
 
-enum { TAB_CLIP, TAB_SOUND, TAB_PORTS };
+enum { TAB_CLIP, TAB_SOUND, TAB_PORTS, TAB_SHELF };
 static const struct { const char *label; int x; } tabs[] = {
-    {"Clipboard", PAD}, {"Sound", PAD + 68}, {"Ports", PAD + 118}};
+    {"Clipboard", PAD}, {"Sound", PAD + 68}, {"Ports", PAD + 118}, {"Shelf", PAD + 164}};
 static int tab;
 
 typedef struct { char *name; GArray *ids; int vol; gboolean muted; } App; /* one per app */
@@ -153,11 +155,19 @@ typedef struct { int port, pid; guint64 start; char *name, *where; } Port; /* pi
 static GPtrArray *ports;
 static int stop_pid;           /* asked "Sure?" about this one */
 
+typedef struct { gboolean uris; char *data, *label; const char *kind; } Item;
+static GPtrArray *shelf;
+static Item *press_item;
+static gboolean drop_over;     /* something is being dragged over the pill */
+
+static gboolean scanning;      /* picking a piece of screen to read */
+
 static char **child_env;       /* our environment before we trimmed it */
 
 enum { HIT_NONE, HIT_CARD, HIT_PREV, HIT_PLAY, HIT_NEXT, HIT_PAUSE, HIT_CLEAR,
        HIT_ROW, HIT_PIN, HIT_NOTE, HIT_NOTES, HIT_ALERT, HIT_BTN,
-       HIT_TAB, HIT_APP, HIT_SLIDER, HIT_PORT, HIT_STOP };
+       HIT_TAB, HIT_APP, HIT_SLIDER, HIT_PORT, HIT_STOP, HIT_SHELF, HIT_UNSHELF,
+       HIT_SCAN };
 typedef struct { int kind, row; } Hit;
 
 static void retarget(void);
@@ -218,7 +228,8 @@ static const char *row_text(int i) {
 }
 static int alert_h(void) { return alert->btn[0] ? 92 : 60; }
 static int list_rows(void) {
-    return tab == TAB_SOUND ? (int)apps->len : tab == TAB_PORTS ? (int)ports->len : rows();
+    return tab == TAB_SOUND ? (int)apps->len : tab == TAB_PORTS ? (int)ports->len
+         : tab == TAB_SHELF ? (int)shelf->len : rows();
 }
 static int panel_h(void) { return LIST_Y + MAX(list_rows(), 1) * ROW_H + PAD - 4; }
 
@@ -264,6 +275,7 @@ static int text_width(const char *s, const char *font) {
 #define F_SMALL "Ubuntu, Sans 9"
 
 static const char *pill_text(void) {
+    if (drop_over) return "Drop to keep it here";
     if (toast) return toast;
     return cur && cur->title ? cur->title : NULL;
 }
@@ -357,11 +369,13 @@ static Hit hit_test(int wx, int wy) {
             return (Hit){HIT_PREV + (int)((x - (PANEL_W - PAD - 90)) / 30), 0};
         return (Hit){HIT_CARD, 0};
     }
-    if (y < HEAD_Y) return (Hit){x >= PANEL_W - PAD - 44 ? HIT_NOTES : HIT_NOTE, 0};
+    if (y < HEAD_Y)
+        return (Hit){x >= PANEL_W - 44 ? HIT_SCAN : x >= PANEL_W - 96 ? HIT_NOTES : HIT_NOTE, 0};
     if (y < LIST_Y) {
         if (x < tabs[1].x - 8) return (Hit){HIT_TAB, TAB_CLIP};
         if (x < tabs[2].x - 8) return (Hit){HIT_TAB, TAB_SOUND};
-        if (x < tabs[2].x + 40) return (Hit){HIT_TAB, TAB_PORTS};
+        if (x < tabs[3].x - 8) return (Hit){HIT_TAB, TAB_PORTS};
+        if (x < tabs[3].x + 46) return (Hit){HIT_TAB, TAB_SHELF};
         if (tab == TAB_CLIP && x >= PANEL_W - PAD - 40) return (Hit){HIT_CLEAR, 0};
         if (tab == TAB_CLIP && x >= PANEL_W - PAD - 100) return (Hit){HIT_PAUSE, 0};
         return (Hit){HIT_NONE, 0};
@@ -373,6 +387,7 @@ static Hit hit_test(int wx, int wy) {
         Port *p = ports->pdata[i];
         return (Hit){p->pid && x >= PANEL_W - 56 ? HIT_STOP : HIT_PORT, i};
     }
+    if (tab == TAB_SHELF) return (Hit){x >= PANEL_W - 40 ? HIT_UNSHELF : HIT_SHELF, i};
     if (i < rows()) return (Hit){x >= PANEL_W - 40 ? HIT_PIN : HIT_ROW, i};
     return (Hit){HIT_NONE, 0};
 }
@@ -513,6 +528,45 @@ static void draw_ports(cairo_t *cr, Hit hot) {
     }
 }
 
+static void draw_shelf(cairo_t *cr, Hit hot) {
+    if (!shelf->len)
+        text_at(cr, "Drag files, links or text onto the pill", F_PILL, PAD, LIST_Y + ROW_H / 2, 0, 0.5);
+    for (int i = 0; i < (int)shelf->len; i++) {
+        Item *it = shelf->pdata[i];
+        double cy = LIST_Y + i * ROW_H + ROW_H / 2;
+        gboolean on = (hot.kind == HIT_SHELF || hot.kind == HIT_UNSHELF) && hot.row == i;
+        if (on) row_highlight(cr, i);
+        text_at(cr, it->label, F_PILL, PAD, cy, PANEL_W - PAD - 84, 0.95);
+        if (!on) {
+            text_at(cr, it->kind, F_SMALL, PANEL_W - PAD - text_width(it->kind, F_SMALL), cy, 0, 0.5);
+            continue;
+        }
+        cairo_set_source_rgba(cr, 1, 1, 1, hot.kind == HIT_UNSHELF ? 1 : 0.6);
+        cairo_set_line_width(cr, 1.6);
+        cairo_move_to(cr, PANEL_W - 28, cy - 4); cairo_line_to(cr, PANEL_W - 20, cy + 4);
+        cairo_move_to(cr, PANEL_W - 20, cy - 4); cairo_line_to(cr, PANEL_W - 28, cy + 4);
+        cairo_stroke(cr);
+    }
+}
+
+/* A T inside viewfinder corners. */
+static void draw_scan(cairo_t *cr, double cx, double cy, gboolean on) {
+    rrect(cr, cx - 15, cy - 14, 30, 28, 8);
+    cairo_set_source_rgba(cr, 1, 1, 1, on ? 0.2 : 0.07);
+    cairo_fill(cr);
+    cairo_set_source_rgba(cr, 1, 1, 1, on ? 1 : 0.7);
+    cairo_set_line_width(cr, 1.4);
+    for (int i = 0; i < 4; i++) {
+        int sx = i & 1 ? 1 : -1, sy = i & 2 ? 1 : -1;
+        cairo_move_to(cr, cx + sx * 8, cy + sy * 4);
+        cairo_line_to(cr, cx + sx * 8, cy + sy * 8);
+        cairo_line_to(cr, cx + sx * 4, cy + sy * 8);
+    }
+    cairo_move_to(cr, cx - 3.5, cy - 3.5); cairo_line_to(cr, cx + 3.5, cy - 3.5);
+    cairo_move_to(cr, cx, cy - 3.5); cairo_line_to(cr, cx, cy + 4);
+    cairo_stroke(cr);
+}
+
 static void draw_panel(cairo_t *cr, Hit hot) {
     draw_art(cr, PAD, PAD, ART, 8);
     double tx = PAD + ART + 12;
@@ -537,12 +591,12 @@ static void draw_panel(cairo_t *cr, Hit hot) {
     }
 
     gboolean on_note = editing || hot.kind == HIT_NOTE;
-    rrect(cr, PAD - 6, NOTE_Y, PANEL_W - 2 * PAD + 12, 28, 8);
+    rrect(cr, PAD - 6, NOTE_Y, PANEL_W - PAD - 40, 28, 8);
     cairo_set_source_rgba(cr, 1, 1, 1, on_note ? 0.14 : 0.07);
     cairo_fill(cr);
-    int note_w = PANEL_W - 2 * PAD - 48;
+    int note_w = PANEL_W - 2 * PAD - 92;
     if (!note->len && !editing) {
-        text_at(cr, "Write a note…", F_PILL, PAD + 2, NOTE_Y + 14, 0, 0.5);
+        text_at(cr, hot.kind == HIT_SCAN ? "Copy text from the screen" : "Write a note…", F_PILL, PAD + 2, NOTE_Y + 14, 0, 0.5);
     } else {
         PangoLayout *l = make_layout(cr, note->str, F_PILL, note_w);
         int tw, th;
@@ -558,23 +612,27 @@ static void draw_panel(cairo_t *cr, Hit hot) {
             cairo_fill(cr);
         }
     }
-    text_at(cr, editing ? "Save" : "Notes", F_SMALL, PANEL_W - PAD - 40, NOTE_Y + 14, 0,
+    text_at(cr, editing ? "Save" : "Notes", F_SMALL, PANEL_W - 86, NOTE_Y + 14, 0,
             hot.kind == HIT_NOTES ? 1 : 0.6);
+    draw_scan(cr, PANEL_W - 23, NOTE_Y + 14, hot.kind == HIT_SCAN);
 
     if (toast) {
         text_at(cr, toast, F_SMALL, PAD, HEAD_Y + 13, tab == TAB_CLIP ? 200 : 300, 0.8);
     } else {
         for (int i = 0; i < (int)G_N_ELEMENTS(tabs); i++) {
             gboolean on = hot.kind == HIT_TAB && hot.row == i;
-            text_at(cr, tabs[i].label, F_SMALL, tabs[i].x, HEAD_Y + 13, 0, i == tab || on ? 1 : 0.5);
+            g_autofree char *label = i == TAB_SHELF && shelf->len
+                ? g_strdup_printf("Shelf %u", shelf->len) : g_strdup(tabs[i].label);
+            text_at(cr, label, F_SMALL, tabs[i].x, HEAD_Y + 13, 0, i == tab || on ? 1 : 0.5);
             if (i != tab) continue;
             cairo_set_source_rgb(cr, accent[0], accent[1], accent[2]);
-            cairo_rectangle(cr, tabs[i].x, HEAD_Y + 22, text_width(tabs[i].label, F_SMALL), 1.5);
+            cairo_rectangle(cr, tabs[i].x, HEAD_Y + 22, text_width(label, F_SMALL), 1.5);
             cairo_fill(cr);
         }
     }
     if (tab == TAB_SOUND) { draw_apps(cr, hot); return; }
     if (tab == TAB_PORTS) { draw_ports(cr, hot); return; }
+    if (tab == TAB_SHELF) { draw_shelf(cr, hot); return; }
     text_at(cr, clip_paused ? "Resume" : "Pause", F_SMALL, PANEL_W - PAD - 88, HEAD_Y + 13, 0,
             hot.kind == HIT_PAUSE || clip_paused ? 1 : 0.6);
     text_at(cr, "Clear", F_SMALL, PANEL_W - PAD - 32, HEAD_Y + 13, 0, hot.kind == HIT_CLEAR ? 1 : 0.6);
@@ -661,8 +719,9 @@ static void draw(void) {
     cairo_clip_preserve(cr);
     cairo_set_source_rgba(cr, tint[0], tint[1], tint[2], 0.78 + 0.14 * MAX(openness, alertness));
     cairo_fill_preserve(cr);
-    cairo_set_source_rgba(cr, 1, 1, 1, 0.16);
-    cairo_set_line_width(cr, 2);
+    if (drop_over) cairo_set_source_rgb(cr, accent[0], accent[1], accent[2]);
+    else cairo_set_source_rgba(cr, 1, 1, 1, 0.16);
+    cairo_set_line_width(cr, drop_over ? 4 : 2);
     cairo_stroke(cr);
 
     cairo_translate(cr, x, y);
@@ -1763,25 +1822,43 @@ static void copy_text(const char *s, Time t) {
     if (XGetSelectionOwner(dpy, A_CLIPBOARD) == win) show_toast(g_strdup("Copied"), 1200);
 }
 
+static Item *out;              /* being dragged off the shelf */
+
+static int item_types(const Item *it, Atom *t) {
+    if (it->uris) { t[0] = A_URIS; return 1; }
+    t[0] = A_UTF8; t[1] = A_TEXT_UTF8; t[2] = A_PLAIN;
+    return 3;
+}
+
 static void serve_selection(XSelectionRequestEvent *r) {
     XSelectionEvent e = {.type = SelectionNotify, .requestor = r->requestor,
                          .selection = r->selection, .target = r->target,
                          .property = None, .time = r->time};
-    Atom prop = r->property ? r->property : r->target;
-    if (owned_text && r->target == A_TARGETS) {
-        Atom t[] = {A_TARGETS, A_UTF8, A_TEXT_UTF8};
-        XChangeProperty(dpy, r->requestor, prop, XA_ATOM, 32, PropModeReplace,
-                        (unsigned char *)t, G_N_ELEMENTS(t));
-        e.property = prop;
-    } else if (owned_text && (r->target == A_UTF8 || r->target == A_TEXT_UTF8)) {
-        XChangeProperty(dpy, r->requestor, prop, r->target, 8, PropModeReplace,
-                        (unsigned char *)owned_text, strlen(owned_text));
+    Atom prop = r->property ? r->property : r->target, types[4] = {A_TARGETS};
+    int n = 1;
+    const char *text = owned_text;
+    if (r->selection == D_SELECTION) {
+        text = out ? out->data : NULL;
+        n += out ? item_types(out, types + 1) : 0;
+    } else {
+        types[n++] = A_UTF8;
+        types[n++] = A_TEXT_UTF8;
+    }
+    for (int i = 0; text && i < n; i++) {
+        if (r->target != types[i]) continue;
+        if (i == 0) XChangeProperty(dpy, r->requestor, prop, XA_ATOM, 32, PropModeReplace,
+                                    (unsigned char *)types, n);
+        else XChangeProperty(dpy, r->requestor, prop, r->target, 8, PropModeReplace,
+                             (unsigned char *)text, strlen(text));
         e.property = prop;
     }
     XSendEvent(dpy, r->requestor, False, 0, (XEvent *)&e);
 }
 
+static void drop_received(XSelectionEvent *e);
+
 static void receive_selection(XSelectionEvent *e) {
+    if (e->selection == D_SELECTION) { drop_received(e); return; }
     if (e->property == None) return;
     gboolean paste = e->property == A_NOTE;
     Atom type; int fmt; unsigned long n, left; unsigned char *d = NULL;
@@ -1958,6 +2035,432 @@ static gboolean single_click(gpointer u) {
     return G_SOURCE_REMOVE;
 }
 
+/* ---------- shelf ---------- */
+static void item_free(gpointer p) {
+    Item *it = p;
+    g_free(it->data);
+    g_free(it->label);
+    g_free(it);
+}
+
+static gboolean shelf_add(const char *data, gboolean uris) {
+    Item *it = g_new0(Item, 1);
+    it->uris = uris;
+    if (uris) {
+        GString *clean = g_string_new(NULL);
+        g_auto(GStrv) lines = g_strsplit(data, "\n", -1);
+        int n = 0;
+        for (int i = 0; lines[i]; i++) {
+            char *u = g_strstrip(lines[i]);
+            if (!*u || *u == '#') continue;
+            g_string_append_printf(clean, "%s\r\n", u);
+            if (n++) continue;
+            g_autofree char *path = g_filename_from_uri(u, NULL, NULL);
+            g_autofree char *base = path ? g_filename_display_basename(path) : g_strdup(u);
+            it->label = preview(base);
+            it->kind = path ? g_file_test(path, G_FILE_TEST_IS_DIR) ? "folder" : "file" : "link";
+        }
+        it->data = g_string_free(clean, FALSE);
+        if (n > 1) {
+            char *one = it->label;
+            it->label = g_strdup_printf("%d files: %s…", n, one);
+            it->kind = "files";
+            g_free(one);
+        }
+    } else {
+        it->data = g_strdup(data);
+        it->label = preview(data);
+        it->kind = "text";
+    }
+    if (!it->label || !*it->label) { item_free(it); return FALSE; }
+    g_ptr_array_insert(shelf, 0, it);
+    return TRUE;
+}
+
+static void shelf_open(int row, Time t) {
+    Item *it = shelf->pdata[row];
+    if (!it->uris) { copy_text(it->data, t); return; }
+    g_autofree char *first = g_strndup(it->data, strcspn(it->data, "\r\n"));
+    if (g_str_has_prefix(first, "file://") || g_str_has_prefix(first, "http://") ||
+        g_str_has_prefix(first, "https://")) launch("xdg-open", first);
+}
+
+static void drag_send(Window to, Atom type, long l1, long l2, long l3, long l4) {
+    XEvent e = {.xclient = {.type = ClientMessage, .window = to, .message_type = type, .format = 32,
+                            .data.l = {win, l1, l2, l3, l4}}};
+    XSendEvent(dpy, to, False, NoEventMask, &e);
+}
+
+/* Dropping onto the pill (XDND target). */
+static Window in_src;
+static int in_ver;
+static Atom in_type;
+static guint in_id;
+
+static void drop_show(gboolean on) {
+    if (drop_over == on) return;
+    drop_over = on;
+    retarget();
+    redraw();
+}
+static gboolean drop_reset(gpointer u) { /* left, finished, or the other app went quiet */
+    (void)u;
+    cancel(&in_id);
+    in_src = None;
+    drop_show(FALSE);
+    return G_SOURCE_REMOVE;
+}
+
+static void drop_enter(XClientMessageEvent *e) {
+    Atom offered[64];
+    unsigned long n = 0, left;
+    in_src = e->data.l[0];
+    in_ver = e->data.l[1] >> 24 & 0xff;
+    in_type = None;
+    if (e->data.l[1] & 1) {
+        Atom type; int fmt; unsigned char *d = NULL;
+        if (XGetWindowProperty(dpy, in_src, D_TYPES, 0, G_N_ELEMENTS(offered), False, XA_ATOM, &type,
+                               &fmt, &n, &left, &d) == Success && d && fmt == 32)
+            memcpy(offered, d, n * sizeof(Atom));
+        else n = 0;
+        if (d) XFree(d);
+    } else {
+        for (; n < 3; n++) offered[n] = e->data.l[2 + n];
+    }
+    Atom want[] = {A_URIS, A_UTF8, A_TEXT_UTF8}; /* best first */
+    for (guint w = 0; w < G_N_ELEMENTS(want) && !in_type; w++)
+        for (unsigned long i = 0; i < n; i++)
+            if (offered[i] == want[w]) in_type = want[w];
+    cancel(&in_id);
+    in_id = g_timeout_add_seconds(20, drop_reset, NULL);
+}
+
+static void drop_finish(gboolean ok) {
+    if (in_src) drag_send(in_src, D_FINISHED, ok, ok ? D_COPY : None, 0, 0);
+    drop_reset(NULL);
+}
+
+static void drop_received(XSelectionEvent *e) {
+    Atom type; int fmt; unsigned long n, left; unsigned char *d = NULL;
+    gboolean ok = FALSE;
+    if (e->property == A_DROPPED && in_src &&
+        XGetWindowProperty(dpy, win, A_DROPPED, 0, MAX_CLIP / 4, True, AnyPropertyType, &type, &fmt,
+                           &n, &left, &d) == Success && d) {
+        ok = fmt == 8 && !left && n && g_utf8_validate((char *)d, n, NULL) &&
+             shelf_add((char *)d, in_type == A_URIS);
+        XFree(d);
+    }
+    if (e->property) XDeleteProperty(dpy, win, A_DROPPED);
+    drop_finish(ok);
+    if (ok) tab = TAB_SHELF;
+    show_toast(ok ? g_strdup_printf("On the shelf  ·  %s", ((Item *)shelf->pdata[0])->label)
+                  : g_strdup("Can't keep that"), 1800);
+}
+
+/* Dragging off the shelf (XDND source). `out` is the item on its way. */
+static Window out_to;
+static int out_ver, out_x, out_y;
+static gboolean out_yes, out_wait, out_moved, out_dropped, out_held;
+static Time out_time;
+static guint out_id;
+
+static void out_end(gboolean taken) {
+    cancel(&out_id);
+    if (taken && out) {
+        g_ptr_array_remove(shelf, out);
+        show_toast(g_strdup("Dropped"), 1200);
+    }
+    out = NULL;
+    out_to = None;
+    out_held = FALSE;
+    retarget();
+    redraw();
+}
+static gboolean out_timeout(gpointer u) { /* no answer: keep the item */
+    (void)u;
+    out_id = 0;
+    out_end(FALSE);
+    return G_SOURCE_REMOVE;
+}
+
+static int drag_aware(Window w) {
+    Atom type; int fmt, v = 0; unsigned long n, left; unsigned char *d = NULL;
+    if (XGetWindowProperty(dpy, w, D_AWARE, 0, 1, False, AnyPropertyType, &type, &fmt, &n, &left,
+                           &d) == Success && d && n && fmt == 32) v = *(long *)d;
+    if (d) XFree(d);
+    return v;
+}
+
+static Window drop_target(int x, int y, int *ver) {
+    Window w = root, child;
+    int tx, ty;
+    while (XTranslateCoordinates(dpy, root, w, x, y, &tx, &ty, &child) && child && child != win) {
+        if ((*ver = drag_aware(child)) >= 3) return child;
+        w = child;
+    }
+    return None;
+}
+
+static void out_position(void) {
+    out_wait = TRUE;
+    out_moved = FALSE;
+    drag_send(out_to, D_POSITION, 0, (long)out_x << 16 | out_y, out_time, D_COPY);
+}
+
+static void out_motion(int x, int y, Time t) {
+    int ver = 0;
+    Window to = drop_target(x, y, &ver);
+    out_x = x; out_y = y; out_time = t;
+    if (to != out_to) {
+        if (out_to) drag_send(out_to, D_LEAVE, 0, 0, 0, 0);
+        out_to = to;
+        out_yes = out_wait = FALSE;
+        out_ver = MIN(ver, 5);
+        if (to) {
+            Atom types[3] = {None, None, None};
+            item_types(out, types);
+            drag_send(to, D_ENTER, (long)out_ver << 24, types[0], types[1], types[2]);
+        }
+    }
+    if (to && out_wait) out_moved = TRUE;
+    else if (to) out_position();
+    /* get the panel out of the way once the pointer has left it */
+    double vx, vy, vw, vh;
+    visible_rect(&vx, &vy, &vw, &vh);
+    gboolean in = mouse_x >= vx && mouse_x < vx + vw && mouse_y >= vy && mouse_y < vy + vh;
+    if (!in && inside) hover(FALSE);
+}
+
+static void out_start(Item *it, Time t) {
+    out = it;
+    out_to = None;
+    out_held = TRUE;
+    out_dropped = FALSE;
+    XSetSelectionOwner(dpy, D_SELECTION, win, t);
+    Cursor c = XCreateFontCursor(dpy, XC_hand2);
+    XChangeActivePointerGrab(dpy, ButtonReleaseMask | PointerMotionMask, c, t);
+    XFreeCursor(dpy, c);
+}
+
+static void out_release(void) {
+    out_held = FALSE;
+    if (out_to && out_wait) { /* it hasn't answered the last move yet */
+        out_dropped = TRUE;
+        out_id = g_timeout_add_seconds(3, out_timeout, NULL);
+    } else if (out_to && out_yes) {
+        cancel(&out_id);
+        out_dropped = FALSE;
+        drag_send(out_to, D_DROP, 0, out_time, 0, 0);
+        out_id = g_timeout_add_seconds(10, out_timeout, NULL);
+    } else {
+        if (out_to) drag_send(out_to, D_LEAVE, 0, 0, 0, 0);
+        out_end(FALSE);
+    }
+}
+
+static void drag_message(XClientMessageEvent *e) {
+    Window from = e->data.l[0];
+    if (e->format != 32) return;
+    if (e->message_type == D_ENTER) {
+        drop_enter(e);
+    } else if (e->message_type == D_POSITION && from == in_src) {
+        gboolean ok = in_type && shelf->len < MAX_ROWS;
+        drag_send(in_src, D_STATUS, ok ? 3 : 2, 0, 0, ok ? D_COPY : None);
+        drop_show(ok);
+    } else if (e->message_type == D_LEAVE && from == in_src) {
+        drop_reset(NULL);
+    } else if (e->message_type == D_DROP && from == in_src) {
+        if (in_type && shelf->len < MAX_ROWS)
+            XConvertSelection(dpy, D_SELECTION, in_type, A_DROPPED, win,
+                              in_ver >= 1 ? e->data.l[2] : CurrentTime);
+        else drop_finish(FALSE);
+    } else if (e->message_type == D_STATUS && out && from == out_to) {
+        out_wait = FALSE;
+        out_yes = e->data.l[1] & 1;
+        if (out_dropped) out_release();
+        else if (out_held && out_moved) out_position();
+    } else if (e->message_type == D_FINISHED && out && from == out_to && !out_held) {
+        out_end(out_ver < 5 || e->data.l[1] & 1);
+    }
+}
+
+/* ---------- text from screen ---------- */
+static Window veil;            /* dims the screen while you pick an area */
+static cairo_surface_t *veil_surf;
+static gboolean picking;
+static int pick_x, pick_y;
+static XRectangle pick;
+static guint scan_id;
+
+static void veil_paint(XRectangle old) {
+    cairo_t *cr = cairo_create(veil_surf);
+    /* only what changed: a full repaint per mouse move would be slow */
+    cairo_rectangle(cr, old.x - 3, old.y - 3, old.width + 6, old.height + 6);
+    cairo_rectangle(cr, pick.x - 3, pick.y - 3, pick.width + 6, pick.height + 6);
+    cairo_clip(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0.35);
+    cairo_paint(cr);
+    if (pick.width && pick.height) {
+        cairo_rectangle(cr, pick.x, pick.y, pick.width, pick.height);
+        cairo_set_source_rgba(cr, 0, 0, 0, 0);
+        cairo_fill_preserve(cr);
+        cairo_set_source_rgb(cr, accent[0], accent[1], accent[2]);
+        cairo_set_line_width(cr, 2);
+        cairo_stroke(cr);
+    }
+    cairo_destroy(cr);
+    cairo_surface_flush(veil_surf);
+}
+
+static void check_fullscreen(void);
+
+static void veil_close(void) {
+    cancel(&scan_id);
+    XUngrabPointer(dpy, CurrentTime);
+    XUngrabKeyboard(dpy, CurrentTime);
+    g_clear_pointer(&veil_surf, cairo_surface_destroy);
+    if (veil) XDestroyWindow(dpy, veil);
+    veil = None;
+    picking = FALSE;
+    XFlush(dpy);
+}
+
+static void scan_end(char *message) { /* takes message */
+    if (veil) veil_close();
+    scanning = FALSE;
+    check_fullscreen();
+    if (message) show_toast(message, 2000);
+}
+static gboolean scan_cancel(gpointer u) {
+    (void)u;
+    scan_id = 0;
+    scan_end(NULL);
+    return G_SOURCE_REMOVE;
+}
+
+static void scan_read(GObject *src, GAsyncResult *res, gpointer u) {
+    (void)u;
+    g_autoptr(GBytes) out_bytes = NULL;
+    gsize len = 0;
+    const char *raw = NULL;
+    if (g_subprocess_communicate_finish(G_SUBPROCESS(src), res, &out_bytes, NULL, NULL) && out_bytes)
+        raw = g_bytes_get_data(out_bytes, &len);
+    g_autofree char *text = g_utf8_make_valid(raw ? raw : "", len);
+    g_strdelimit(text, "\f", '\n');
+    g_strstrip(text);
+    if (!*text) {
+        show_toast(g_strdup("No text found there"), 2000);
+    } else if (strlen(text) >= MAX_CLIP) {
+        show_toast(g_strdup("Too much text, pick a smaller area"), 2500);
+    } else {
+        copy_text(text, CurrentTime);
+        if (!clip_paused && index_of(pins, text) < 0) hist_add(text);
+        g_autofree char *p = preview(text);
+        show_toast(g_strdup_printf("Copied  ·  %s", p), 2500);
+    }
+    malloc_trim(0);
+}
+
+/* Grey, enlarged, dark-on-light: what Tesseract reads best. Returned as a PGM file. */
+static GBytes *scan_image(XRectangle a) {
+    XImage *img = XGetImage(dpy, root, a.x, a.y, a.width, a.height, AllPlanes, ZPixmap);
+    if (!img || img->bits_per_pixel != 32) { if (img) XDestroyImage(img); return NULL; }
+    double s = CLAMP(sqrt(6e6 / ((double)a.width * a.height)), 1, 3);
+    int w = a.width * s, h = a.height * s;
+    cairo_surface_t *from = cairo_image_surface_create_for_data((guchar *)img->data,
+        CAIRO_FORMAT_RGB24, a.width, a.height, img->bytes_per_line);
+    cairo_surface_t *to = cairo_image_surface_create(CAIRO_FORMAT_RGB24, w, h);
+    cairo_t *cr = cairo_create(to);
+    cairo_scale(cr, s, s);
+    cairo_set_source_surface(cr, from, 0, 0);
+    cairo_pattern_set_extend(cairo_get_source(cr), CAIRO_EXTEND_PAD);
+    cairo_paint(cr);
+    cairo_destroy(cr);
+    cairo_surface_destroy(from);
+    XDestroyImage(img);
+
+    cairo_surface_flush(to);
+    const guchar *px = cairo_image_surface_get_data(to);
+    int stride = cairo_image_surface_get_stride(to);
+    g_autofree char *head = g_strdup_printf("P5\n%d %d\n255\n", w, h);
+    gsize hl = strlen(head), total = hl + (gsize)w * h;
+    guchar *pgm = g_malloc(total), *o = pgm + hl;
+    memcpy(pgm, head, hl);
+    guint64 sum = 0;
+    for (int y = 0; y < h; y++) {
+        const guint32 *row = (const guint32 *)(px + y * stride);
+        for (int x = 0; x < w; x++) {
+            guint32 p = row[x];
+            guchar g = ((p >> 16 & 255) * 77 + (p >> 8 & 255) * 150 + (p & 255) * 29) >> 8;
+            *o++ = g;
+            sum += g;
+        }
+    }
+    cairo_surface_destroy(to);
+    if (sum / ((gsize)w * h) < 128)
+        for (gsize i = hl; i < total; i++) pgm[i] = 255 - pgm[i];
+    return g_bytes_new_take(pgm, total);
+}
+
+static gboolean scan_grab(gpointer u) { /* runs once the dimming is off the screen */
+    (void)u;
+    scan_id = 0;
+    g_autoptr(GBytes) image = scan_image(pick);
+    g_autoptr(GSubprocess) sp = image ? g_subprocess_new(
+        G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+        G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL, "tesseract", "stdin", "stdout", "--dpi", "200",
+        "--psm", "6", NULL) : NULL;
+    if (sp) g_subprocess_communicate_async(sp, image, NULL, scan_read, NULL);
+    scan_end(g_strdup(sp ? "Reading…" : "Couldn't read the screen"));
+    return G_SOURCE_REMOVE;
+}
+
+static void scan_start(Time t) {
+    g_autofree char *tess = g_find_program_in_path("tesseract");
+    if (!tess) { show_toast(g_strdup("Needs the tesseract-ocr package"), 3000); return; }
+    scanning = TRUE;
+    check_fullscreen(); /* hides the pill */
+    int w = DisplayWidth(dpy, scr), h = DisplayHeight(dpy, scr);
+    XWindowAttributes wa;
+    XGetWindowAttributes(dpy, win, &wa);
+    Cursor c = XCreateFontCursor(dpy, XC_crosshair);
+    XSetWindowAttributes a = {.override_redirect = True, .background_pixel = 0x59000000,
+                              .border_pixel = 0, .colormap = wa.colormap, .cursor = c};
+    veil = XCreateWindow(dpy, root, 0, 0, w, h, 0, 32, InputOutput, wa.visual, CWOverrideRedirect |
+                         CWBackPixel | CWBorderPixel | CWColormap | CWCursor, &a);
+    XStoreName(dpy, veil, "hoverpill scan");
+    veil_surf = cairo_xlib_surface_create(dpy, veil, wa.visual, w, h);
+    XMapRaised(dpy, veil);
+    int got = XGrabPointer(dpy, veil, False, ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
+                           GrabModeAsync, GrabModeAsync, None, c, t);
+    XGrabKeyboard(dpy, veil, False, GrabModeAsync, GrabModeAsync, t); /* for Esc */
+    XFreeCursor(dpy, c);
+    pick = (XRectangle){0};
+    if (got != GrabSuccess) scan_end(g_strdup("Can't do that right now, try again"));
+    else scan_id = g_timeout_add_seconds(30, scan_cancel, NULL); /* grabs stop the screen locking */
+}
+
+static void scan_event(XEvent *e) {
+    XRectangle old = pick;
+    if (e->type == KeyPress) {
+        if (XLookupKeysym(&e->xkey, 0) == XK_Escape) scan_end(NULL);
+    } else if (e->type == ButtonPress) {
+        if (e->xbutton.button != 1) { scan_end(NULL); return; }
+        picking = TRUE;
+        pick_x = e->xbutton.x_root; pick_y = e->xbutton.y_root;
+    } else if (e->type == MotionNotify && picking) {
+        while (XCheckTypedWindowEvent(dpy, veil, MotionNotify, e)) {} /* only the latest matters */
+        int x = e->xmotion.x_root, y = e->xmotion.y_root;
+        pick = (XRectangle){MIN(x, pick_x), MIN(y, pick_y), ABS(x - pick_x), ABS(y - pick_y)};
+        veil_paint(old);
+    } else if (e->type == ButtonRelease && e->xbutton.button == 1 && picking) {
+        if (pick.width < 8 || pick.height < 8) { scan_end(NULL); return; }
+        veil_close();
+        scan_id = g_timeout_add(120, scan_grab, NULL);
+    }
+}
+
 static void on_click(Hit h, Time t) {
     if (editing && h.kind != HIT_NOTE) {
         if (h.kind == HIT_NOTES) note_save();
@@ -1991,6 +2494,12 @@ static void on_click(Hit h, Time t) {
         retarget();
         break;
     case HIT_APP: app_mute(h.row); break;
+    case HIT_SCAN: scan_start(t); break;
+    case HIT_SHELF: shelf_open(h.row, t); break;
+    case HIT_UNSHELF:
+        if (shelf->pdata[h.row] != out) g_ptr_array_remove_index(shelf, h.row);
+        retarget();
+        break;
     case HIT_PORT: {
         Port *p = ports->pdata[h.row];
         g_autofree char *addr = g_strdup_printf("%slocalhost:%d", p->pid ? "http://" : "", p->port);
@@ -2022,6 +2531,7 @@ static void check_fullscreen(void) {
                                 &d) == Success && d)
         for (unsigned long i = 0; i < n; i++) full |= ((Atom *)d)[i] == A_FULLSCREEN;
     if (d) XFree(d);
+    full |= scanning;
     if (full == hidden) return;
     hidden = full;
     if (full) {
@@ -2051,6 +2561,7 @@ static void on_event(XEvent *e) {
         redraw();
         return;
     }
+    if (veil && e->xany.window == veil) { scan_event(e); return; }
     switch (e->type) {
     case Expose: if (!e->xexpose.count) redraw(); break;
     case EnterNotify:
@@ -2063,10 +2574,19 @@ static void on_event(XEvent *e) {
     case MotionNotify:
         mouse_x = e->xmotion.x; mouse_y = e->xmotion.y;
         if (sliding >= 0) { slide_to(mouse_x); break; }
+        if (out_held) { out_motion(e->xmotion.x_root, e->xmotion.y_root, e->xmotion.time); break; }
         if (stop_pid && hit_test(mouse_x, mouse_y).kind != HIT_STOP) stop_pid = 0;
         if (pressed) {
             int dx = e->xmotion.x_root - press_rx, dy = e->xmotion.y_root - press_ry;
-            if (!dragging && hypot(dx, dy) > DRAG_SLOP) dragging = TRUE;
+            if (!dragging && hypot(dx, dy) > DRAG_SLOP) {
+                if (press_item) { /* a shelf row goes by itself, anything else moves the pill */
+                    if (!out && g_ptr_array_find(shelf, press_item, NULL))
+                        out_start(press_item, e->xmotion.time);
+                    press_item = NULL;
+                    break;
+                }
+                dragging = TRUE;
+            }
             if (dragging) {
                 pill_cx = press_cx + dx;
                 pill_y = press_py + dy;
@@ -2088,6 +2608,7 @@ static void on_event(XEvent *e) {
                 slide_to(e->xbutton.x);
                 break;
             }
+            press_item = h.kind == HIT_SHELF && !editing ? shelf->pdata[h.row] : NULL;
             press_rx = e->xbutton.x_root; press_ry = e->xbutton.y_root;
             press_cx = pill_cx; press_py = pill_y;
         } else if (e->xbutton.button == 4 || e->xbutton.button == 5) {
@@ -2106,6 +2627,8 @@ static void on_event(XEvent *e) {
         pressed = FALSE;
         if (sliding >= 0) {
             sliding = -1;
+        } else if (out_held) {
+            out_release();
         } else if (dragging) {
             dragging = FALSE;
             place(TRUE);
@@ -2121,7 +2644,10 @@ static void on_event(XEvent *e) {
     case KeyPress: if (editing) note_key(&e->xkey); break;
     case SelectionRequest: serve_selection(&e->xselectionrequest); break;
     case SelectionNotify: receive_selection(&e->xselection); break;
-    case SelectionClear: g_clear_pointer(&owned_text, g_free); break;
+    case SelectionClear:
+        if (e->xselectionclear.selection == A_CLIPBOARD) g_clear_pointer(&owned_text, g_free);
+        break;
+    case ClientMessage: drag_message(&e->xclient); break;
     case PropertyNotify:
         if (e->xproperty.atom == A_ACTIVE || e->xproperty.atom == A_STATE) check_fullscreen();
         break;
@@ -2168,6 +2694,11 @@ static void x_init(void) {
     A_CLIPBOARD = ATOM("CLIPBOARD"); A_TARGETS = ATOM("TARGETS"); A_UTF8 = ATOM("UTF8_STRING");
     A_TEXT_UTF8 = ATOM("text/plain;charset=utf-8"); A_PROP = ATOM("HOVERPILL_SEL");
     A_NOTE = ATOM("HOVERPILL_NOTE");
+    D_AWARE = ATOM("XdndAware"); D_ENTER = ATOM("XdndEnter"); D_POSITION = ATOM("XdndPosition");
+    D_STATUS = ATOM("XdndStatus"); D_LEAVE = ATOM("XdndLeave"); D_DROP = ATOM("XdndDrop");
+    D_FINISHED = ATOM("XdndFinished"); D_SELECTION = ATOM("XdndSelection");
+    D_TYPES = ATOM("XdndTypeList"); D_COPY = ATOM("XdndActionCopy"); A_URIS = ATOM("text/uri-list");
+    A_PLAIN = ATOM("text/plain"); A_DROPPED = ATOM("HOVERPILL_DROP");
     A_PWHINT = ATOM("x-kde-passwordManagerHint"); A_ACTIVE = ATOM("_NET_ACTIVE_WINDOW");
     A_STATE = ATOM("_NET_WM_STATE"); A_FULLSCREEN = ATOM("_NET_WM_STATE_FULLSCREEN");
     A_WORKAREA = ATOM("_NET_WORKAREA");
@@ -2188,6 +2719,8 @@ static void x_init(void) {
     XClassHint ch = {"hoverpill", "hoverpill"};
     XSetClassHint(dpy, win, &ch);
     XSetSelectionOwner(dpy, lock, win, CurrentTime);
+    long xdnd = 5;
+    XChangeProperty(dpy, win, D_AWARE, XA_ATOM, 32, PropModeReplace, (unsigned char *)&xdnd, 1);
     surf = cairo_xlib_surface_create(dpy, win, vi.visual, PANEL_W, WIN_H);
 
     XSelectInput(dpy, root, PropertyChangeMask);
@@ -2220,6 +2753,7 @@ int main(int argc, char **argv) {
     note = g_string_new(NULL);
     apps = g_ptr_array_new_with_free_func(app_free);
     ports = g_ptr_array_new_with_free_func(port_free);
+    shelf = g_ptr_array_new_with_free_func(item_free);
     pins_load();
     x_init();
     load_position();

@@ -25,7 +25,10 @@ an idle minute was too small to measure.
 | Click Notes | Open `quick-notes.txt` in your Documents folder |
 | Sound tab | Set each app's volume; click a name to mute it |
 | Ports tab | See your local servers; click to open in the browser, or Stop |
-| Drag | Move the pill (it remembers where) |
+| Drag files, links or text onto the pill | Keep them on the Shelf tab for later |
+| Drag a shelf row out | Drop it into another app; click a row to open or copy it |
+| Click the T button, then drag a box | Copy the text in that part of the screen |
+| Drag anywhere else | Move the pill (it remembers where) |
 
 Works with any player that supports MPRIS, such as Spotify and most browsers.
 It hides while an app is fullscreen.
@@ -33,6 +36,13 @@ It hides while an app is fullscreen.
 The Ports tab hides the random high ports that apps use privately. Databases and other
 servers run by the system are listed without Stop, and clicking one copies its address.
 Stop asks twice, then asks the program to quit.
+
+The shelf holds up to 12 items until hoverpill restarts. It remembers where files are and
+never moves or deletes them, so an item stops working if you move its file. An item leaves
+the shelf once another app takes it.
+
+Text from screen works offline and needs `tesseract-ocr`. It reads English unless you change
+the `tesseract` call in the source. Esc or right-click cancels.
 
 ## Pop-ups
 
@@ -58,7 +68,8 @@ Needs an X11 session (not Wayland), plus `curl` for web album art and `pactl` fo
 
 ```sh
 sudo apt install build-essential pkg-config libxext-dev libxfixes-dev libxrandr-dev \
-  libpango1.0-dev libgdk-pixbuf-2.0-dev curl pulseaudio-utils
+  libpango1.0-dev libgdk-pixbuf-2.0-dev curl pulseaudio-utils \
+  tesseract-ocr
 make install     # to ~/.local/bin
 make autostart   # also start it at login
 ```
@@ -71,6 +82,8 @@ Quit with `pkill -x hoverpill`. Remove with `make uninstall`.
 - Copies that a password manager marks as secret are skipped. Not all of them do this.
 - Pinned snippets are saved as plain text in `~/.config/hoverpill/pins`, readable only
   by you. Don't pin passwords.
+- The shelf is in memory only. Scanned text goes to the clipboard and its history; the
+  picture is never saved.
 - Notes are plain text, in a file only you can read.
 - The only network use is downloading album covers when a player gives a web link.
 
@@ -83,4 +96,4 @@ Quit with `pkill -x hoverpill`. Remove with `make uninstall`.
 - [x] 0.1: pill, music, copy history, pinned snippets
 - [x] 0.2: pop-ups for resource hogs, finished commands and downloads; quick note
 - [x] 0.3: port list, app volume mixer
-- [ ] 0.4: drop shelf, text from screen
+- [x] 0.4: drop shelf, text from screen
