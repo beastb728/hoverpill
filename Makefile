@@ -1,4 +1,4 @@
-VERSION = 0.8.1
+VERSION = 0.8.2
 PKGS    = x11 xext xfixes xrandr cairo-xlib pangocairo gdk-pixbuf-2.0 gio-2.0 gio-unix-2.0
 CFLAGS ?= -O2 -g
 PREFIX ?= $(HOME)/.local

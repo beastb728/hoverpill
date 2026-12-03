@@ -100,6 +100,23 @@ ok "shortcut choice is saved"         'grep -qx key=4 "$SET"'
 for i in 1 2; do click 400 $((168 + 12 * 28)); done; click 594 141; away; type '6*7'; key Return; sleep 0.3
 ok "back on a free one, it works"     'grep -qx key=1 "$SET" && [ "$(get)" = 42 ]'
 kill $HOLD; sleep 1.5
+# another app holding the whole keyboard, as an open menu does
+cat > "$OUT/menu.c" <<'C'
+#include <X11/Xlib.h>
+#include <stdlib.h>
+#include <unistd.h>
+int main(int c, char **v) {
+    Display *d = XOpenDisplay(NULL);
+    XGrabKeyboard(d, DefaultRootWindow(d), False, 1, 1, CurrentTime);
+    XSync(d, False);
+    usleep(atoi(v[c - 1]) * 1000);
+}
+C
+gcc "$OUT/menu.c" -o "$OUT/menu" -lX11
+"$OUT/menu" 700 & sleep 0.2; ./hoverpill --type; sleep 1; xdotool type --delay 25 '5*5'; key Return; sleep 0.3
+ok "waits for a menu to close"        '[ "$(get)" = 25 ]'
+sleep 1.5; "$OUT/menu" 3000 & sleep 0.2; ./hoverpill --type; sleep 4.5
+ok "gives up tidily if it stays"      '[ $(height) -lt 60 ]'
 
 # --- focus guard
 xclock 2>/dev/null & CLOCK=$!; sleep 0.5; W=$(xdotool search --class xclock | tail -1)

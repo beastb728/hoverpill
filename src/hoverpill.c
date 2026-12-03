@@ -3148,13 +3148,33 @@ static void box_run(void) {
     g_string_truncate(note, 0);
 }
 
+static void note_start(Time t);
+static guint grab_id;
+static int grab_tries;
+static gboolean grab_again(gpointer u) {
+    (void)u;
+    grab_id = 0;
+    if (expanded && !hidden) note_start(CurrentTime);
+    else grab_tries = 0;
+    redraw();
+    return G_SOURCE_REMOVE;
+}
+
 static void note_start(Time t) {
     if (editing) return;
     /* The pill never takes window focus, so borrow the keyboard while typing. */
     if (XGrabKeyboard(dpy, win, False, GrabModeAsync, GrabModeAsync, t) != GrabSuccess) {
+        if (grab_tries++ < 20) { /* a menu or pop-up has it; that is usually over in a moment */
+            if (!grab_id) grab_id = g_timeout_add(60, grab_again, NULL);
+            return;
+        }
+        grab_tries = 0;
         show_toast(g_strdup("Can't type right now, try again"), 2000);
+        pointer_check(); /* closes the panel if the mouse isn't on it */
         return;
     }
+    grab_tries = 0;
+    cancel(&grab_id);
     XGrabPointer(dpy, win, True, ButtonPressMask | ButtonReleaseMask | PointerMotionMask |
                  EnterWindowMask | LeaveWindowMask, GrabModeAsync, GrabModeAsync, None, None, t);
     xim = XOpenIM(dpy, NULL, NULL, NULL);
