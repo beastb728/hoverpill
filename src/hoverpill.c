@@ -38,8 +38,8 @@
 /* ---------- layout ---------- */
 #define PILL_H 32
 #define PILL_EMPTY_W 48
-#define PILL_TEXT_MAX 170      /* resting */
-#define PILL_TOAST_MAX 290     /* briefly, when something happens */
+#define PILL_TEXT_MAX 150      /* resting */
+#define PILL_TOAST_MAX 215     /* briefly, when something happens */
 #define PANEL_W 340
 #define PAD 14
 #define ART 52
@@ -148,7 +148,7 @@ static gboolean clip_paused;
 static char *owned_text;
 
 typedef struct {
-    char *name, *owner, *title, *artist, *art;
+    char *name, *owner, *title, *brief, *artist, *art; /* brief: the title without clutter */
     gint64 length;
     gboolean playing;
     guint64 stamp;
@@ -451,11 +451,34 @@ static int text_width(const char *s, const char *font) {
 #define F_TITLE "Ubuntu, Sans Medium 11"
 #define F_SMALL "Ubuntu, Sans 9"
 
+/* Drops the likes of - From "Some Film", (feat. Someone) and [Official Video]. */
+static char *short_title(const char *title) {
+    static const char *clutter[] = {"from ", "feat", "ft.", "with ", "remaster", "live", "official", "lyric",
+                                    "audio", "video", "version", "edit", "mono", "stereo", "deluxe",
+                                    "soundtrack", "single", "bonus", "acoustic", "visuali", NULL};
+    static const char *marks[] = {" - ", " (", " ["};
+    char *out = g_strdup(title);
+    for (char *c = out + 1; *out && *c; c++) {
+        gboolean mark = FALSE;
+        for (int i = 0; i < 3; i++) mark |= g_str_has_prefix(c, marks[i]);
+        if (!mark) continue;
+        g_autofree char *rest = g_utf8_strdown(c + (c[1] == '-' ? 3 : 2), -1);
+        for (int i = 0; clutter[i]; i++)
+            if (g_str_has_prefix(rest, clutter[i]) ||
+                (c[1] != '-' ? strstr(rest, clutter[i]) != NULL
+                             : strstr(rest, "remaster") || strstr(rest, "version") || strstr(rest, " edit"))) {
+                *c = 0;
+                return out;
+            }
+    }
+    return out;
+}
+
 static const char *pill_text(void) {
     if (drop_over) return "Drop to keep it here";
     if (toast) return toast;
     if (guessing) return GUESS_LABEL;
-    return cur && cur->title ? cur->title : NULL;
+    return cur && cur->title ? cur->brief : NULL;
 }
 
 /* ---------- geometry ---------- */
@@ -1311,6 +1334,7 @@ static void targets(double *w, double *h) {
     *h = drop_over && fun ? 46 : PILL_H; /* open wide */
     *w = t ? (fun ? FACE_W : 0) + 35 + MIN(text_width(t, F_PILL) + 2, toast ? PILL_TOAST_MAX : PILL_TEXT_MAX) + 12
            : PILL_EMPTY_W;
+    *w = MIN(*w, PANEL_W); /* the window is no wider than this */
 }
 
 static double target_w, target_h;
@@ -2507,32 +2531,34 @@ static void guess_end(gboolean right) {
     redraw();
 }
 
-/* Letters and digits only, no accents, and without "(Remastered)", "- Live" or "feat. X". */
-static char *plain_title(const char *s) {
-    g_autofree char *split = g_utf8_normalize(s, -1, G_NORMALIZE_ALL);
-    g_autofree char *low = g_utf8_casefold(split ? split : s, -1);
-    const char *cuts[] = {"(", "[", " - ", " feat", " ft."};
-    for (guint i = 0; i < G_N_ELEMENTS(cuts); i++) {
-        char *at = strstr(low, cuts[i]);
-        if (at && at > low) *at = 0;
-    }
+/* Letters and digits only, without accents. */
+static char *plain(const char *text) {
+    g_autofree char *split = g_utf8_normalize(text, -1, G_NORMALIZE_ALL);
+    g_autofree char *low = g_utf8_casefold(split ? split : text, -1);
     GString *out = g_string_new(NULL);
     for (const char *c = low; *c; c = g_utf8_next_char(c))
         if (g_unichar_isalnum(g_utf8_get_char(c))) g_string_append_unichar(out, g_utf8_get_char(c));
     return g_string_free(out, FALSE);
 }
 
-static gboolean guess_right(const char *guess) {
-    g_autofree char *g = plain_title(guess), *t = plain_title(cur ? cur->title : "");
+static gboolean guess_matches(const char *guess, const char *title) {
+    g_autofree char *g = plain(guess), *t = plain(title);
     if (!*g || !*t) return FALSE;
     /* most of the title is good enough */
     return !strcmp(g, t) || (strstr(t, g) && g_utf8_strlen(g, -1) * 10 >= g_utf8_strlen(t, -1) * 6);
 }
 
+static gboolean guess_right(const char *guess) {
+    if (!cur) return FALSE;
+    const char *dash = strstr(cur->brief, " - "); /* videos are often "Artist - Song" */
+    return guess_matches(guess, cur->title) || guess_matches(guess, cur->brief) ||
+           (dash && guess_matches(guess, dash + 3));
+}
+
 /* ---------- media players (MPRIS) ---------- */
 static void player_free(gpointer p) {
     Player *pl = p;
-    g_free(pl->name); g_free(pl->owner); g_free(pl->title);
+    g_free(pl->name); g_free(pl->owner); g_free(pl->title); g_free(pl->brief);
     g_free(pl->artist); g_free(pl->art);
     g_free(pl);
 }
@@ -2677,8 +2703,8 @@ static void choose_player(void) {
         if (cur && cur->playing && opt[S_GUESS]) guess_start();
         else if (cur && cur->playing && !expanded)
             show_toast(cur->artist && *cur->artist
-                           ? g_strdup_printf("%s  ·  %s", cur->title, cur->artist)
-                           : g_strdup(cur->title), 3500);
+                           ? g_strdup_printf("%s  ·  %s", cur->brief, cur->artist)
+                           : g_strdup(cur->brief), 3500);
     }
     if (expanded) tick(NULL);
     retarget();
@@ -2699,7 +2725,11 @@ static void apply_props(Player *p, GVariant *dict) {
     g_clear_pointer(&p->art, g_free);
     p->length = 0;
     g_autofree char *title = NULL;
-    if (g_variant_lookup(md, "xesam:title", "s", &title)) p->title = preview(title);
+    g_clear_pointer(&p->brief, g_free);
+    if (g_variant_lookup(md, "xesam:title", "s", &title)) {
+        p->title = preview(title);
+        p->brief = short_title(p->title);
+    }
     g_auto(GStrv) artists = NULL;
     if (g_variant_lookup(md, "xesam:artist", "^as", &artists)) {
         g_autofree char *joined = g_strjoinv(", ", artists);

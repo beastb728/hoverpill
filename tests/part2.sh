@@ -135,6 +135,24 @@ title 'Homework about fullscreen'; xprop -id "$W" -f _NET_WM_STATE 32a -set _NET
 ok "leaves other fullscreen apps alone" '! xwininfo -name hoverpill | grep -q IsViewable'
 xprop -id "$W" -remove _NET_WM_STATE; kill $CLOCK; sleep 0.5; stop
 
+# --- long text, and guessing titles that come with clutter
+player() { dbus-send --session --print-reply --dest=org.mpris.MediaPlayer2.fake /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player.$1 >/dev/null; }
+ends() { # first and last lit column of the pill, within its 368px window at x 266
+    import -window root -crop 368x1+266+24 +repage -depth 8 txt:- | awk -F'[,: ]' '!/^#/ && !/#000000/ {if (a == "") a = $1; b = $1} END {print a, b}'; }
+fits() { read -r a b <<< "$(ends)"; [ $a -gt 14 ] && [ $b -lt 353 ] && [ $((b - a)) -lt 310 ]; }
+start_at 450 8; sleep 4; player Previous; sleep 1.3; shot 70-long-song
+ok "a long song fits ($(ends))"       fits
+sleep 4; shot 71-long-song-rest;      ok "and at rest ($(ends))"      fits
+put 'a very long piece of copied text that goes on and on and on and then goes on a bit more than that'; sleep 0.8; shot 72-long-copy
+ok "a long copy fits ($(ends))"       fits
+stop; echo guess=1 > "$SET"; start_at 450 8; sleep 12
+seen() { import -window root -crop 160x22+354+26 +repage -resize 400% -negate png:- | tesseract stdin stdout --psm 7 2>/dev/null; }
+player Previous; at 450 20; sleep 1; a=$(seen); click 380 110; xdotool type --delay 25 'some artist'; key Return; sleep 0.3; b=$(seen)
+ok "the title is hidden, and the artist is not the answer" '[[ $a == *Guess* && $b == *Guess* ]]'
+xdotool type --delay 25 'blue harbor'; key Return; sleep 0.3; xdotool type --delay 25 'Blue Harbour'; key Return; sleep 0.5; shot 73-guessed; b=$(seen)
+ok "the song alone is ($b)"           '[[ $b == *Artist* ]]'
+away; stop; : > "$SET"; player Next; player Next
+
 # --- tickling and colours
 start_at 450 8; sleep 3.5; at 532 21; sleep 1
 for i in $(seq 1 8); do xdotool mousemove 524 21; sleep 0.05; xdotool mousemove 541 21; sleep 0.05; done

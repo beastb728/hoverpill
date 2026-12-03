@@ -11,7 +11,9 @@ bus = dbus.SessionBus()
 name = dbus.service.BusName("org.mpris.MediaPlayer2.fake", bus)
 TRACKS = [("Midnight Drive", "The Example Band"),
           ("A Really Long Song Title That Cannot Possibly Fit In A Pill", "Someone & Others"),
-          ("夜に駆ける", "テスト")]
+          ("夜に駆ける", "テスト"),
+          ("Some Artist - Blue Harbour (Official Video)", "Some Channel"),
+          ('Paper Lanterns On The Hill - From "Toy Film 5"', "First Singer, Second Singer")]
 
 
 class Fake(dbus.service.Object):
