@@ -56,7 +56,7 @@
 #define MAX_HIST 6             /* shown */
 #define KEEP_HIST 50           /* kept, for searching */
 #define MAX_PINS 6
-#define WIN_H (146 + S_ROWS * ROW_H + PAD) /* settings is the tallest page */
+#define WIN_H (146 + MAX_ROWS * ROW_H + PAD) /* a full list is the tallest page */
 #define MAX_CLIP (64 * 1024)
 #define MAX_ART (8 * 1024 * 1024)
 
@@ -106,8 +106,8 @@
 
 /* ---------- settings ---------- */
 enum { S_FUN, S_OUTFITS, S_GUESS, S_NOTES, S_CLIP, S_SOUND, S_PORTS, S_SHELF, S_DOWNLOADS,
-       S_COMMANDS, S_HOGS, S_GUARD, S_KEY, S_SIZE, S_GLASS, S_SKIN, S_LYRICS, S_ROWS, /* the rest have no row of their own */
-       S_FOCUS = S_ROWS, S_BIRTHDAY, S_SECS, S_COUNT };
+       S_COMMANDS, S_HOGS, S_GUARD, S_KEY, S_SIZE, S_GLASS, S_SKIN, S_LYRICS,
+       S_FOCUS, S_BIRTHDAY, S_SECS, S_COUNT };
 static const struct { const char *key, *label; int def, values; const char *names[9]; } spec[S_COUNT] = {
     [S_FUN] = {"fun", "Blob and fun", 1, 2, {0}},
     [S_OUTFITS] = {"outfits", "Outfits", 1, 9, {"Off", "On", "Surprise me", "Wizard", "Pirate", "Crown",
@@ -132,6 +132,14 @@ static const struct { const char *key, *label; int def, values; const char *name
     [S_SECS] = {"guess_seconds", NULL, 10, 121, {0}}, /* shown on the guess row */
 };
 static int opt[S_COUNT];
+
+#define PAGE_ROWS 6            /* S_COUNT ends a page early */
+static const struct { const char *label; int width, rows[PAGE_ROWS]; } pages[] = {
+    {"Look", 46, {S_SKIN, S_OUTFITS, S_SIZE, S_GLASS, S_COUNT}},
+    {"Fun", 40, {S_FUN, S_GUESS, S_LYRICS, S_COUNT}},
+    {"Panel", 50, {S_NOTES, S_CLIP, S_SOUND, S_PORTS, S_SHELF, S_KEY}},
+    {"Alerts", 50, {S_DOWNLOADS, S_COMMANDS, S_HOGS, S_GUARD, S_COUNT}}};
+static int page;
 static double scale = 1;       /* the pill is laid out at 1 and drawn at this */
 
 /* ---------- state ---------- */
@@ -191,11 +199,12 @@ static double tint[3] = {0.09, 0.09, 0.11}, accent[3] = {0.85, 0.85, 0.9};
 static int vol_steps;
 
 typedef struct {
-    enum { ALERT_CMD, ALERT_FILE, ALERT_HOG, ALERT_FOCUS } kind;
+    enum { ALERT_CMD, ALERT_FILE, ALERT_HOG, ALERT_FOCUS, ALERT_HELLO } kind;
     char *title, *detail, *path;
     const char *btn[2];
     gboolean bad, confirm, party;
     int ms;
+    int step;                  /* of the hello */
     int pid;                   /* for hogs; start guards against pid reuse */
     guint64 start;
     char *name;
@@ -303,7 +312,7 @@ static gboolean receiving;     /* the code is for sending files here */
 static gboolean working;       /* a helper program is running */
 
 /* What pressing Enter in the note box would do. */
-static enum { B_NOTE, B_BIRTHDAY, B_CALC, B_TIMER, B_BLOCK, B_UNBLOCK, B_APP, B_SLEEP, B_PASTE } box;
+static enum { B_NOTE, B_BIRTHDAY, B_CALC, B_TIMER, B_BLOCK, B_UNBLOCK, B_APP, B_SLEEP, B_PASTE, B_HELP } box;
 static char *box_label, *box_arg;
 static double box_value;
 typedef struct { char *name, *low, *path; } Program;
@@ -325,7 +334,7 @@ enum { HIT_NONE, HIT_CARD, HIT_PREV, HIT_PLAY, HIT_NEXT, HIT_PAUSE, HIT_CLEAR,
        HIT_TAB, HIT_APP, HIT_SLIDER, HIT_PORT, HIT_STOP, HIT_SHELF, HIT_UNSHELF,
        HIT_SCAN, HIT_OFF, HIT_FACE, HIT_GEAR,
        HIT_DONE, HIT_SET, HIT_TIMER, HIT_REVEAL, HIT_MORE, HIT_DEED,
-       HIT_SOURCE, HIT_SECS, HIT_FRIEND, HIT_RECEIVE };
+       HIT_PAGE, HIT_SOURCE, HIT_SECS, HIT_FRIEND, HIT_RECEIVE };
 typedef struct { int kind, row; } Hit;
 
 static void retarget(void);
@@ -413,7 +422,7 @@ static void settings_save(void) {
     g_string_free(out, TRUE);
 }
 
-static void settings_load(void) {
+static gboolean settings_load(void) { /* FALSE: there are none yet */
     g_autofree char *path = config_path("settings"), *text = NULL, *plain = config_path("plain");
     for (int i = 0; i < S_COUNT; i++) opt[i] = spec[i].def;
     if (g_file_get_contents(path, &text, NULL, NULL)) {
@@ -430,6 +439,18 @@ static void settings_load(void) {
     opt[S_SECS] = MAX(opt[S_SECS], 5);
     fun = opt[S_FUN];
     scale = (double[]){0.85, 1, 1.25}[opt[S_SIZE]];
+    return text != NULL;
+}
+
+static int page_x(int i) {
+    int x = PAD;
+    for (int j = 0; j < i; j++) x += pages[j].width;
+    return x;
+}
+static int page_rows(void) {
+    int n = 0;
+    while (n < PAGE_ROWS && pages[page].rows[n] != S_COUNT) n++;
+    return n;
 }
 
 static int tab_x(int i) {
@@ -456,7 +477,7 @@ static const char *row_text(int i) {
 static int alert_h(void) { return alert->btn[0] ? 92 : 60; }
 static int list_rows(void) {
     return tab == TAB_SOUND ? (int)apps->len : tab == TAB_PORTS ? (int)ports->len
-         : tab == TAB_SHELF ? (int)shelf->len : tab == TAB_SETTINGS ? S_ROWS
+         : tab == TAB_SHELF ? (int)shelf->len : tab == TAB_SETTINGS ? page_rows()
          : tab == TAB_ACTIONS ? deed_count : tab == TAB_NONE || tab == TAB_QR ? 0 : rows();
 }
 static int panel_h(void) {
@@ -694,6 +715,8 @@ static Hit hit_test(int wx, int wy) {
     if (y < HEAD_Y)
         return (Hit){x >= PANEL_W - 44 ? HIT_SCAN : x >= PANEL_W - 96 ? HIT_NOTES : HIT_NOTE, 0};
     if (y < LIST_Y) {
+        for (int i = 0; tab == TAB_SETTINGS && i < (int)G_N_ELEMENTS(pages); i++)
+            if (x >= page_x(i) - 8 && x < page_x(i) + pages[i].width - 8) return (Hit){HIT_PAGE, i};
         if (tab >= TAB_SETTINGS && tab < TAB_NONE) return (Hit){x >= PANEL_W - PAD - 44 ? HIT_DONE : HIT_NONE, 0};
         for (int i = 0; i < TABS; i++)
             if (opt[tabs[i].opt] && x >= tab_x(i) - 8 && x < tab_x(i) + tabs[i].width - 8)
@@ -706,7 +729,7 @@ static Hit hit_test(int wx, int wy) {
     int i = (y - LIST_Y) / ROW_H;
     if (i >= list_rows()) return (Hit){HIT_NONE, 0};
     if (tab == TAB_SETTINGS)
-        return (Hit){i == S_GUESS && x >= SECS_X && x < SECS_X + 44 ? HIT_SECS : HIT_SET, i};
+        return (Hit){pages[page].rows[i] == S_GUESS && x >= SECS_X && x < SECS_X + 44 ? HIT_SECS : HIT_SET, i};
     if (tab == TAB_ACTIONS) return (Hit){HIT_DEED, i};
     if (tab == TAB_SOUND) return (Hit){x >= SLIDER_X - 8 ? HIT_SLIDER : HIT_APP, i};
     if (tab == TAB_PORTS) {
@@ -973,9 +996,10 @@ static void draw_icons(cairo_t *cr, Hit hot) {
 }
 
 static void draw_settings(cairo_t *cr, Hit hot) {
-    for (int i = 0; i < S_ROWS; i++) {
-        double cy = LIST_Y + i * ROW_H + ROW_H / 2;
-        if ((hot.kind == HIT_SET || hot.kind == HIT_SECS) && hot.row == i) row_highlight(cr, i);
+    for (int row = 0; row < page_rows(); row++) {
+        int i = pages[page].rows[row];
+        double cy = LIST_Y + row * ROW_H + ROW_H / 2;
+        if ((hot.kind == HIT_SET || hot.kind == HIT_SECS) && hot.row == row) row_highlight(cr, row);
         text_at(cr, spec[i].label, F_PILL, PAD, cy, 0, 0.95);
         if (spec[i].names[0]) {
             const char *v = spec[i].names[opt[i]];
@@ -1027,6 +1051,14 @@ static void draw_note(cairo_t *cr, Hit hot) {
     draw_scan(cr, PANEL_W - 23, NOTE_Y + 14, hot.kind == HIT_SCAN);
 }
 
+static void draw_tab(cairo_t *cr, const char *label, int x, gboolean open, gboolean on) {
+    text_at(cr, label, F_SMALL, x, HEAD_Y + 13, 0, open || on ? 1 : 0.5);
+    if (!open) return;
+    cairo_set_source_rgb(cr, accent[0], accent[1], accent[2]);
+    cairo_rectangle(cr, x, HEAD_Y + 22, text_width(label, F_SMALL), 1.5);
+    cairo_fill(cr);
+}
+
 static void draw_panel(cairo_t *cr, Hit hot) {
     draw_art(cr, PAD, PAD, ART, 8);
     draw_icons(cr, hot);
@@ -1063,19 +1095,18 @@ static void draw_panel(cairo_t *cr, Hit hot) {
         text_at(cr, enter, F_SMALL, PAD, HEAD_Y + 13, tab == TAB_CLIP ? 200 : 260, 1);
     } else if (toast) {
         text_at(cr, toast, F_SMALL, PAD, HEAD_Y + 13, tab == TAB_CLIP ? 200 : 260, 0.8);
+    } else if (tab == TAB_SETTINGS) {
+        for (int i = 0; i < (int)G_N_ELEMENTS(pages); i++)
+            draw_tab(cr, pages[i].label, page_x(i), i == page, hot.kind == HIT_PAGE && hot.row == i);
     } else if (tab >= TAB_SETTINGS && tab < TAB_NONE) {
-        text_at(cr, tab == TAB_SETTINGS ? "Settings" : deed_title, F_SMALL, PAD, HEAD_Y + 13, 250, 1);
+        text_at(cr, deed_title, F_SMALL, PAD, HEAD_Y + 13, 250, 1);
     } else {
         for (int i = 0; i < TABS; i++) {
             if (!opt[tabs[i].opt]) continue;
             gboolean on = hot.kind == HIT_TAB && hot.row == i;
             g_autofree char *label = i == TAB_SHELF && shelf->len
                 ? g_strdup_printf("Shelf %u", shelf->len) : g_strdup(tabs[i].label);
-            text_at(cr, label, F_SMALL, tab_x(i), HEAD_Y + 13, 0, i == tab || on ? 1 : 0.5);
-            if (i != tab) continue;
-            cairo_set_source_rgb(cr, accent[0], accent[1], accent[2]);
-            cairo_rectangle(cr, tab_x(i), HEAD_Y + 22, text_width(label, F_SMALL), 1.5);
-            cairo_fill(cr);
+            draw_tab(cr, label, tab_x(i), i == tab, on);
         }
     }
     if (tab >= TAB_SETTINGS && tab < TAB_NONE) {
@@ -1137,6 +1168,10 @@ static void draw_alert(cairo_t *cr, double w, Hit hot) {
     } else if (alert->kind == ALERT_FOCUS) { /* clock */
         cairo_arc(cr, cx, cy, 7, 0, 2 * G_PI);
         cairo_move_to(cr, cx, cy - 4); cairo_line_to(cr, cx, cy); cairo_line_to(cr, cx + 3, cy + 2);
+    } else if (alert->kind == ALERT_HELLO) { /* a face */
+        cairo_new_sub_path(cr); cairo_arc(cr, cx - 4, cy - 3, 0.8, 0, 2 * G_PI);
+        cairo_new_sub_path(cr); cairo_arc(cr, cx + 4, cy - 3, 0.8, 0, 2 * G_PI);
+        cairo_new_sub_path(cr); cairo_arc(cr, cx, cy + 1, 5, 0.3, G_PI - 0.3);
     } else if (alert->bad) {                 /* cross */
         cairo_move_to(cr, cx - 4, cy - 4); cairo_line_to(cr, cx + 4, cy + 4);
         cairo_move_to(cr, cx + 4, cy - 4); cairo_line_to(cr, cx - 4, cy + 4);
@@ -2436,6 +2471,29 @@ static void hogs_watch(gboolean on) {
     if (on) id = g_timeout_add_seconds(hog_poll, look, NULL);
 }
 
+/* A few words when it's new here, or when you type "tips". */
+static void hello(int step) {
+    static const struct { const char *title, *detail; } tips[] = {
+        {"Hi! I live here now", "Hover over me for music, notes and copies"},
+        {"Feed me", "Drop files or text on me and I'll keep them"},
+        {"Tell me things", NULL},
+        {"Play with me", "Throw me, or sit me on top of a window"},
+        {"That's it", "The gear has hats, colours and off switches"}};
+    Alert *a = g_new0(Alert, 1);
+    a->kind = ALERT_HELLO;
+    a->step = step;
+    a->ms = 120000;
+    a->title = g_strdup(tips[step].title);
+    a->detail = tips[step].detail ? g_strdup(tips[step].detail)
+              : opt[S_KEY] ? g_strdup_printf("%s, then 12*7, 25m or a note", spec[S_KEY].names[opt[S_KEY]])
+                           : g_strdup("Click the note box: 12*7, 25m or a note");
+    gboolean last = step == G_N_ELEMENTS(tips) - 1;
+    a->btn[0] = last ? "Again" : "Skip";
+    a->btn[1] = last ? "Done" : "Next";
+    g_queue_push_head(&alerts, a);
+    alert_next();
+}
+
 static void alert_button(int i) {
     Alert *a = alert;
     const char *b = a->btn[i];
@@ -2449,6 +2507,14 @@ static void alert_button(int i) {
         focus_start(F_BREAK);
     } else if (!strcmp(b, "Focus")) {
         focus_start(F_WORK);
+    } else if (!strcmp(b, "Next") || !strcmp(b, "Again")) {
+        int step = *b == 'N' ? a->step + 1 : 0;
+        cancel(&alert_id);
+        alert_on = FALSE;
+        hello(step);           /* straight on to it */
+        alertness = 1;
+        wobble(10);
+        return;
     } else if (!strcmp(b, "Close")) {
         if (!a->confirm) { a->confirm = TRUE; return; } /* unsaved work may be lost */
         if (same_process(a->pid, a->start) && !kill(a->pid, SIGTERM))
@@ -3754,6 +3820,7 @@ static void box_update(void) {
         box_set(B_TIMER, g_strdup_printf("focus for %d minutes", mins), NULL);
         return;
     }
+    if (!strcmp(low, "tips") || !strcmp(low, "help")) { box_set(B_HELP, g_strdup("show the tips"), NULL); return; }
     if (!strcmp(low, "sleep off") || !strcmp(low, "paste off")) {
         box_value = 0;
         box_set(*low == 's' ? B_SLEEP : B_PASTE, g_strdup(*low == 's' ? "cancel the sleep timer" : "stop pasting in order"), NULL);
@@ -3803,6 +3870,7 @@ static void box_run(void) {
         else sleep_cancel();
         show_toast(box_value ? g_strdup_printf("Music stops in %d min", (int)box_value) : g_strdup("The music plays on"), 2500);
     }
+    if (box == B_HELP) hello(0); /* once the panel closes */
     if (box == B_PASTE) {
         queue_end();
         if (box_value) queue_start(box_value);
@@ -4733,6 +4801,7 @@ static void setting_click(int i) {
 }
 
 static void tab_open(int t) {
+    if (t == TAB_SETTINGS) page = 0;
     if (t == TAB_SETTINGS && tab != TAB_SETTINGS) tab_before = tab == TAB_ACTIONS ? TAB_SHELF : tab;
     tab = t;
     tab_fix();
@@ -4776,7 +4845,8 @@ static void on_click(Hit h, Time t) {
         if (tab == TAB_QR) { cancel(&qr_id); share_stop(); tab_before = TAB_SHELF; }
         tab_open(tab_before);
         break;
-    case HIT_SET: setting_click(h.row); break;
+    case HIT_PAGE: page = h.row; retarget(); break;
+    case HIT_SET: setting_click(pages[page].rows[h.row]); break;
     case HIT_TIMER: focus_toggle(); break;
     case HIT_SECS: {
         static const int steps[] = {5, 10, 15, 20, 30, 60};
@@ -5147,7 +5217,7 @@ static void on_event(XEvent *e) {
                 if (!phase) opt[S_FOCUS] = CLAMP(opt[S_FOCUS] + step, 5, 90);
                 settings_save();
                 redraw();
-            } else if (h.row == S_GUESS && (h.kind == HIT_SET || h.kind == HIT_SECS)) {
+            } else if ((h.kind == HIT_SET || h.kind == HIT_SECS) && pages[page].rows[h.row] == S_GUESS) {
                 guess_secs(opt[S_SECS] + step);
             } else if (h.kind <= HIT_NEXT || h.kind == HIT_FACE || h.kind == HIT_SOURCE) {
                 vol_steps += e->xbutton.button == 4 ? 1 : -1;
@@ -5314,7 +5384,7 @@ int main(int argc, char **argv) {
 
     hist = g_ptr_array_new_with_free_func(g_free);
     pins = g_ptr_array_new_with_free_func(g_free);
-    settings_load();
+    gboolean known = settings_load();
     colours_apply();
     tab_fix();
     if (g_getenv("HOVERPILL_TEST_DATE")) test_date = atoi(g_getenv("HOVERPILL_TEST_DATE"));
@@ -5344,5 +5414,6 @@ int main(int argc, char **argv) {
     gaze_start();
     retarget();
     malloc_trim(0);
+    if (!known) { settings_save(); hello(0); }
     g_main_loop_run(g_main_loop_new(NULL, FALSE));
 }

@@ -50,8 +50,9 @@ the `tesseract` call in the source. Esc or right-click cancels.
 
 ## Settings
 
-The gear in the panel lists every feature with a switch, plus the pill's size and how
-see-through it is. Switching something off also stops its background work.
+The gear in the panel has four short pages: **Look** (colour, outfits, size, see-through),
+**Fun**, **Panel** (which tabs there are, and the shortcut) and **Alerts**. Switching something
+off also stops its background work. Type `tips` in the note box to see the first-run tips again.
 
 ## Focus timer
 
@@ -140,6 +141,7 @@ Enter will do:
 | `25m` or `1h` | Start a focus timer |
 | `sleep 30m`, `sleep off` | Fade the music out and pause it after a while |
 | `paste 3`, `paste off` | Paste the last 3 copies one after another, in the order you copied them |
+| `tips` | See the first-run tips again |
 | `block steam`, `unblock reddit` | Change what the focus guard watches for |
 | `birthday 14 march` | Get a party hat that day |
 | Anything else, or `note ...` | Save a note |
@@ -211,3 +213,4 @@ Remove with `make uninstall`.
 - [x] 0.8: send to phone, file actions, one box, focus guard, colours, tickling
 - [x] 0.9: switch between players, forgiving guesses, choose the seconds
 - [x] 0.10: lyrics, sleep timer, copy search, paste in order, from phone, hats, sitting on windows, a friend
+- [x] 0.11: settings in four pages, a hello on first run

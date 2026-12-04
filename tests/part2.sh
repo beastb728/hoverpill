@@ -95,9 +95,9 @@ int main(void) {
 }
 C
 gcc "$OUT/hold.c" -o "$OUT/hold" -lX11; "$OUT/hold" & HOLD=$!; sleep 0.3
-echo key=3 > "$SET"; start_at 450 8; sleep 4; at 450 20; sleep 1; click 580 22; click 400 $((168 + 12 * 28)); shot 57-taken
+echo key=3 > "$SET"; start_at 450 8; sleep 4; at 450 20; sleep 1; click 580 22; setting $Panel 5; shot 57-taken
 ok "shortcut choice is saved"         'grep -qx key=4 "$SET"'
-for i in 1 2; do click 400 $((168 + 12 * 28)); done; click 594 141; away; type '6*7'; key Return; sleep 0.3
+for i in 1 2; do row 5; done; click 594 141; away; type '6*7'; key Return; sleep 0.3
 ok "back on a free one, it works"     'grep -qx key=1 "$SET" && [ "$(get)" = 42 ]'
 kill $HOLD; sleep 1.5
 # another app holding the whole keyboard, as an open menu does
@@ -158,9 +158,9 @@ ok "a browser's song change hides the title at once" '[[ $a == *Guess* && $b == 
 sleep 11; a=$(seen); player PlayPause; sleep 0.4; player PlayPause; sleep 0.4; b=$(seen)
 ok "it is shown after the time ($a), and not asked again" '[[ $a == *Paper* && $b == *Paper* ]]'
 away; stop; echo guess=0 > "$SET"; start_at 450 8; sleep 4
-at 450 20; sleep 1; a=$(seen); click 580 22; click 400 $((168 + 2 * 28)); b=$(seen); shot 74-just-on
+at 450 20; sleep 1; a=$(seen); click 580 22; setting $Fun 1; b=$(seen); shot 74-just-on
 ok "switching it on starts with this song" '[[ $a == *Paper* && $b == *Guess* ]]'
-click 400 $((168 + 2 * 28)); b=$(seen)
+row 1; b=$(seen)
 ok "switching it off shows the title" '[[ $b == *Paper* ]]'
 click 594 141; away; stop; : > "$SET"; player Next
 
@@ -181,8 +181,8 @@ ok "closing it falls back to the other" '[[ $b != *Second* ]] && kill -0 $PILL'
 away; stop
 
 # --- seconds to guess: on the guess row, x ~555
-echo guess=1 > "$SET"; start_at 450 8; sleep 2; at 450 20; sleep 1; click 580 22
-click 555 $((168 + 2 * 28)); shot 78-seconds
+echo guess=1 > "$SET"; start_at 450 8; sleep 2; at 450 20; sleep 1; click 580 22; click $Fun 141
+click 555 $((168 + 28)); shot 78-seconds
 ok "a click changes the seconds"      'grep -qx guess_seconds=15 "$SET" && grep -qx guess=1 "$SET"'
 for i in 1 2 3; do xdotool click 5; sleep 0.1; done; sleep 0.3
 ok "scrolling too, to 5 at least"     'grep -qx guess_seconds=5 "$SET"'

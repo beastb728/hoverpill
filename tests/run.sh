@@ -42,6 +42,7 @@ printf 'XDG_DOWNLOAD_DIR="$HOME/dl"\nXDG_DOCUMENTS_DIR="$HOME/docs"\n' > "$XDG_C
 export HOVERPILL_TEST_ONLY=hogtest HOVERPILL_TEST_POLL=1
 printf '#!/bin/sh\necho "$@" >> "%s/open.log"\n' "$OUT" > "$OUT/bin/xdg-open"; chmod +x "$OUT/bin/xdg-open"
 : > "$OUT/open.log"; cp "$(command -v yes)" "$OUT/bin/hogtest"
+mkdir -p "$XDG_CONFIG_HOME/hoverpill"; : > "$XDG_CONFIG_HOME/hoverpill/settings" # not new here
 ./hoverpill 2> "$OUT/stderr.log" & PILL=$!
 
 fails=0
@@ -74,6 +75,8 @@ frame() { import -window root rgb:- | md5sum; } # near an edge the pill moves in
 start_at() { echo "$1 $2" > "$POS"; [ -n "$KEEP" ] || rm -f "$XDG_CONFIG_HOME/hoverpill/shelf"; HOVERPILL_TEST_NAP=${3:-60} ./hoverpill 2>> "$OUT/stderr.log" & PILL=$!; sleep 1.2; }
 stop() { kill $PILL; wait $PILL 2>/dev/null; sleep 0.2; }
 row() { click 400 $((168 + $1 * 28)); }
+Look=305; Fun=350; Panel=395; Alerts=445
+setting() { click $1 141; row $2; } # with settings open: page, row
 got() { grep -c "^GOT" "$OUT/drag.log"; }
 drag() { # from x y, to x y; stays held when a fifth argument is given
     at "$1" "$2"; xdotool mousedown 1; sleep 0.1
@@ -274,17 +277,17 @@ away 2; echo '450 668' > "$POS"; stop; start_at 450 668
 # --- settings: gear at x 580, y 22; rows from y 154, 28px each
 stop; away 0; start_at 450 8; sleep 3
 at 450 20; sleep 1; click 580 22; shot 32-settings
-row 8; away
+setting $Alerts 0; shot 32-alerts; away
 echo hi > "$D/quiet.bin"; sleep 1.5
 ok "downloads off: no pop-up"         'grep -qx downloads=0 "$SET" && [ $(height) -lt 60 ]'
-at 450 20; sleep 1; row 8; away
+at 450 20; sleep 1; row 0; away
 echo hi > "$D/loud.bin"; sleep 1.5
 ok "downloads on again: pop-up"       '[ $(height) -gt 70 ]'
 click 340 40; away
-at 450 20; sleep 1; row 4; row 9; click 602 141; shot 33-no-clipboard; away
+at 450 20; sleep 1; setting $Panel 1; setting $Alerts 1; click 602 141; shot 33-no-clipboard; away
 put 'not recorded'; ./hoverpill --done 0 99 'make'; sleep 1
 ok "clipboard and commands off: quiet" '[ $(height) -lt 60 ]'
-at 450 20; sleep 1; click 580 22; row 4; row 9; click 602 141; click 320 141; shot 34-clipboard-back
+at 450 20; sleep 1; click 580 22; setting $Panel 1; setting $Alerts 1; click 602 141; click 320 141; shot 34-clipboard-back
 ok "nothing was recorded while off"   'grep -qx clipboard=1 "$SET" && [ "$(get)" = "not recorded" ]'
 away; stop
 

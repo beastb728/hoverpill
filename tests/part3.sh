@@ -111,4 +111,16 @@ read -r x y <<< "$(where)"; ok "for real"  '[ $y -lt 10 ]'
 at 100 100; sleep 5; t0=$(awk '{print $14+$15}' /proc/$PILL/stat); sleep 10; t1=$(awk '{print $14+$15}' /proc/$PILL/stat)
 ok "idle: $((t1 - t0)) CPU ticks in 10s" '[ $((t1 - t0)) -le 8 ]' # 0.9 used 8 with a song on
 stop
+
+# --- the first run
+rm "$SET"; start_at 450 8; sleep 1.2; shot 99-hello-1; h=$(height)
+for i in 2 3 4 5; do click 570 75; shot 99-hello-$i; done
+ok "a newcomer gets tips ($h high)"   '[ $h -gt 70 ] && [ $(height) -gt 70 ]'
+click 570 75; away 1.5;               ok "which end"                  '[ $(height) -lt 60 ]'
+at 450 20; sleep 1; click 580 22
+for p in Look Fun Panel Alerts; do click ${!p} 141; shot 99-page-$p; done; click 594 141
+type 'tips'; key Return; away 2;      ok "tips shows them again"      '[ $(height) -gt 70 ]'
+click 490 75; away 1; stop; start_at 450 8; sleep 1.5
+ok "no tips the second time"          '[ $(height) -lt 60 ]'
+stop
 ok "nothing on stderr (part 3)"       '! grep -vE "PyGIWarning|import" "$OUT/stderr.log" | grep -q .'
