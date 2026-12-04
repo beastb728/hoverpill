@@ -1,16 +1,47 @@
 # hoverpill
 
-A small see-through pill that floats on your Linux desktop. It shows the current
-song, opens into music controls, quick notes and clipboard history when you hover
-over it, and pops up when a download or slow command finishes.
+A small see-through pill that lives on your Linux desktop, with a blob inside. It shows the
+song that's playing, and opens into music controls, notes, copy history and a drop shelf when
+you hover over it. You can also throw it.
 
-![hoverpill](docs/screenshot.png)
+![The pill opening, doing a sum, eating a picture, riding on a window, falling off and being thrown](docs/demo.gif)
 
-Written in C. It sleeps until something happens, apart from a quick look at CPU
-and memory every 15 seconds, a check of where the mouse is about
-twice a second (not in serious mode), and a refresh each second while the panel is open. Measured on Ubuntu 22.04: 11 to 17 MB resident, of which
-1 to 2 MB is its own and the rest is libraries shared with other apps. It uses about 0.1% of one
-CPU core when left alone, and up to about 1% while the mouse moves right next to it.
+**It needs an X11 session.** It isn't made for Wayland, which many desktops now use by default.
+On those that still offer it, you can pick an Xorg session from the gear on the login screen.
+
+- **Music:** controls for any player, switching between apps, volume per app, lyrics, a sleep timer
+- **Copying:** search your last 50 copies, pin some, paste several in order, copy text off the screen
+- **Files:** drop them on the pill for later, send them to your phone or get them from it
+- **One box:** Ctrl+Alt+B for sums, opening apps, timers and notes
+- **Focus:** a timer, and a blob that glares at you when you open YouTube
+- **The blob:** hats, moods, sitting on windows. One right-click turns all of it off.
+
+It is one small C program. It uses well under 1% of one CPU core when left alone, about 1% while
+the mouse moves right next to it, and 11 to 17 MB of memory, most of it shared with other apps.
+
+## Install
+
+**Ubuntu 22.04 or newer, Debian 12 or newer:** download the `.deb` from the
+[releases page](https://github.com/beastb728/hoverpill/releases), then:
+
+```sh
+sudo apt install ./hoverpill_*.deb
+```
+
+Open Hoverpill from your apps menu. It also starts when you log in, unless you turn it off with
+the power button in its panel. Remove it with `sudo apt remove hoverpill`.
+
+**From source:** this also needs `curl` for album covers and `pactl` for volume.
+
+```sh
+sudo apt install build-essential pkg-config libxext-dev libxfixes-dev libxrandr-dev \
+  libpango1.0-dev libgdk-pixbuf-2.0-dev curl pulseaudio-utils \
+  tesseract-ocr imagemagick poppler-utils zip
+make install     # to ~/.local/bin
+make autostart   # also start it at login
+```
+
+Remove that one with `make uninstall`. `make deb` builds the package.
 
 ## Use
 
@@ -80,6 +111,8 @@ everything you play for more than a second is sent there, videos in the browser 
 (unless they're over 12 minutes). Nothing else is sent.
 
 ## The blob
+
+![Some of its colours and pages](docs/screenshot.png)
 
 The pill is alive. It watches your mouse when it's near, bobs along for a few beats when a
 song starts, naps when things are quiet, sweats when the CPU is busy, faints when a command
@@ -159,30 +192,17 @@ between pastes. Copying something new ends it.
   below 8%. Close asks twice, then asks the program to quit. Ignore lasts until hoverpill
   restarts.
 - **Slow commands:** a terminal command that took 15 seconds or more finishes or fails.
-  This one is bash only and needs a line in `~/.bashrc`, after `make install`:
+  This one is bash only and needs a line in `~/.bashrc`:
 
   ```sh
-  . ~/.local/share/hoverpill/hoverpill.bash
+  . /usr/share/hoverpill/hoverpill.bash            # installed from the .deb
+  . ~/.local/share/hoverpill/hoverpill.bash        # or from source
   ```
 
 Click a pop-up to dismiss it. Pop-ups wait while an app is fullscreen.
 
 While you type a note, hoverpill holds the keyboard, so other shortcuts pause. It lets go
 when you finish, click elsewhere, or stop typing for a minute.
-
-## Install
-
-Needs an X11 session (not Wayland), plus `curl` for web album art and `pactl` for volume.
-
-```sh
-sudo apt install build-essential pkg-config libxext-dev libxfixes-dev libxrandr-dev \
-  libpango1.0-dev libgdk-pixbuf-2.0-dev curl pulseaudio-utils \
-  tesseract-ocr imagemagick poppler-utils zip
-make install     # to ~/.local/bin
-make autostart   # also start it at login
-```
-
-Remove with `make uninstall`.
 
 ## Privacy
 
@@ -199,18 +219,24 @@ Remove with `make uninstall`.
 
 ## Test
 
-`tests/run.sh` runs the real program in a nested X server with a fake player.
+`tests/run.sh` runs the real program in a nested X server with a fake player. All of it takes
+about 20 minutes; `PART=1`, `2` or `3` runs a part.
 
-## Plan
+## Versions
 
-- [x] 0.1: pill, music, copy history, pinned snippets
-- [x] 0.2: pop-ups for resource hogs, finished commands and downloads; quick note
-- [x] 0.3: port list, app volume mixer
-- [x] 0.4: drop shelf, text from screen
-- [x] 0.5: turn it off and on
-- [x] 0.6: the blob, throwing, wobble, confetti
-- [x] 0.7: settings, focus timer, outfits, guess the song
-- [x] 0.8: send to phone, file actions, one box, focus guard, colours, tickling
-- [x] 0.9: switch between players, forgiving guesses, choose the seconds
-- [x] 0.10: lyrics, sleep timer, copy search, paste in order, from phone, hats, sitting on windows, a friend
-- [x] 0.11: settings in four pages, a hello on first run
+- 0.1: pill, music, copy history, pinned snippets
+- 0.2: pop-ups for resource hogs, finished commands and downloads; quick note
+- 0.3: port list, app volume mixer
+- 0.4: drop shelf, text from screen
+- 0.5: turn it off and on
+- 0.6: the blob, throwing, wobble, confetti
+- 0.7: settings, focus timer, outfits, guess the song
+- 0.8: send to phone, file actions, one box, focus guard, colours, tickling
+- 0.9: switch between players, forgiving guesses, choose the seconds
+- 0.10: lyrics, sleep timer, copy search, paste in order, from phone, hats, sitting on windows, a friend
+- 0.11: settings in four pages, a hello on first run
+- 1.0: a package, an icon, a licence
+
+## Licence
+
+[MIT](LICENSE)

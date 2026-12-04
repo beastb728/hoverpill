@@ -1,3 +1,4 @@
 hoverpill
 !src/hoverpill*
 *.o
+*.deb

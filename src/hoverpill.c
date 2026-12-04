@@ -5362,6 +5362,11 @@ int main(int argc, char **argv) {
         if (was_on || !strcmp(cmd, "--off")) { mark_off(TRUE); return 0; }
     }
     if (!strcmp(cmd, "--type")) return !send_word("type");
+    if (!g_strcmp0(g_getenv("XDG_SESSION_TYPE"), "wayland")) {
+        if (!strcmp(cmd, "--login")) return 0;
+        g_printerr("hoverpill is made for X11. On Wayland much of it won't work: "
+                   "choose an Xorg session on the login screen.\n");
+    }
     if (!strcmp(cmd, "--login")) {
         if (is_off()) return 0;
     } else if (!strcmp(cmd, "--on") || !strcmp(cmd, "--toggle")) {
