@@ -5,7 +5,7 @@ mkdir -p "$XDG_CONFIG_HOME/hoverpill" "$HOME/pics" "$HOME/.local/share/applicati
 export HOVERPILL_TEST_URL=$OUT/url
 P=$HOME/pics
 gcc -Isrc tests/unit.c -o "$OUT/unit" $(pkg-config --cflags --libs glib-2.0) -lm
-ok "calculator"                       '"$OUT/unit" > "$OUT/unit.log"'
+ok "calculator and guesses"           '"$OUT/unit" > "$OUT/unit.log"'
 shelve() { # puts files on the shelf by dragging them from the GTK app, then opens the panel
     away 0.5
     NO_AT_BRIDGE=1 GIO_USE_VFS=local python3 tests/drag_app.py "$@" >> "$OUT/drag.log" 2>&1 & DRAG=$!
@@ -149,7 +149,7 @@ stop; echo guess=1 > "$SET"; start_at 450 8; sleep 12
 seen() { import -window root -crop 160x22+354+26 +repage -resize 400% -negate png:- | tesseract stdin stdout --psm 7 2>/dev/null; }
 player Previous; at 450 20; sleep 1; a=$(seen); click 380 110; xdotool type --delay 25 'some artist'; key Return; sleep 0.3; b=$(seen)
 ok "the title is hidden, and the artist is not the answer" '[[ $a == *Guess* && $b == *Guess* ]]'
-xdotool type --delay 25 'blue harbor'; key Return; sleep 0.3; xdotool type --delay 25 'Blue Harbour'; key Return; sleep 0.5; shot 73-guessed; b=$(seen)
+xdotool type --delay 25 'blue harbro'; key Return; sleep 0.5; shot 73-guessed; b=$(seen)
 ok "the song alone is ($b)"           '[[ $b == *Some* ]]'
 away; sleep 4
 # the player is on track 4 of 5; BrowserNext goes to 5, then round to 1
@@ -163,6 +163,32 @@ ok "switching it on starts with this song" '[[ $a == *Paper* && $b == *Guess* ]]
 click 400 $((168 + 2 * 28)); b=$(seen)
 ok "switching it off shows the title" '[[ $b == *Paper* ]]'
 click 594 141; away; stop; : > "$SET"; player Next
+
+# --- two players at once: names above the song, from x 358, y 20
+start_at 450 8
+python3 tests/fake_player.py "file://$OUT/art.png" spare.instance42 > "$OUT/player2.log" 2>/dev/null & TWO=$!
+sleep 4; player PlayPause; player PlayPause; sleep 0.5; at 450 20; sleep 1; shot 75-two-players; a=$(seen)
+click 448 20; at 450 60; sleep 0.3; shot 76-switched; b=$(seen)
+ok "a click switches player ($a to $b)" '[[ $a != *Second* && $b == *Second* ]]'
+n=$(calls PlayPause); click 561 48
+ok "the buttons go to that one"       '[ $(calls PlayPause) = $n ] && grep -qx PlayPause "$OUT/player2.log"'
+click 561 48; away; player PlayPause; player PlayPause; at 450 20; sleep 1; b=$(seen)
+ok "your choice stays while it plays" '[[ $b == *Second* ]]'
+click 561 48; away; player PlayPause; player PlayPause; at 450 20; sleep 1; b=$(seen)
+ok "and gives way once it stops"      '[[ $b != *Second* ]]'
+click 448 20; kill $TWO; sleep 0.5; shot 77-one-left; b=$(seen)
+ok "closing it falls back to the other" '[[ $b != *Second* ]] && kill -0 $PILL'
+away; stop
+
+# --- seconds to guess: on the guess row, x ~555
+echo guess=1 > "$SET"; start_at 450 8; sleep 2; at 450 20; sleep 1; click 580 22
+click 555 $((168 + 2 * 28)); shot 78-seconds
+ok "a click changes the seconds"      'grep -qx guess_seconds=15 "$SET" && grep -qx guess=1 "$SET"'
+for i in 1 2 3; do xdotool click 5; sleep 0.1; done; sleep 0.3
+ok "scrolling too, to 5 at least"     'grep -qx guess_seconds=5 "$SET"'
+click 594 141; a=$(seen); sleep 6; b=$(seen)
+ok "and the game keeps to it"         '[[ $a == *Guess* && $b != *Guess* ]]'
+away; stop; : > "$SET"
 
 # --- tickling and colours
 start_at 450 8; sleep 3.5; at 532 21; sleep 1

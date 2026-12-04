@@ -1,5 +1,6 @@
-/* Checks the calculator, and prints QR codes as images for tests/qr_read.py to read back. */
+/* Checks the calculator and song guesses, and prints QR codes as images for tests/qr_read.py to read back. */
 #include "calc.h"
+#include "guess.h"
 #include "qr.h"
 
 int main(int argc, char **argv) {
@@ -35,6 +36,34 @@ int main(int argc, char **argv) {
         deep[sizeof deep - 1] = 0;
         bad += calc(deep, &v);
     }
-    g_print("calculator: %d wrong\n", bad);
+    const struct { const char *guess, *title, *brief, *artist; gboolean ok; } s[] = {
+        {"blinding lihgts", "Blinding Lights", NULL, "The Weeknd", TRUE},
+        {"scientist", "The Scientist", NULL, "Coldplay", TRUE},
+        {"rock n roll", "Rock & Roll", NULL, "Led Zeppelin", TRUE},
+        {"dont stop beleiving", "Don’t Stop Believin'", NULL, "Journey", TRUE},
+        {"hill lanterns paper", "Paper Lanterns On The Hill", NULL, "X", TRUE},
+        {"deja vu", "Déjà Vu", NULL, "X", TRUE},
+        {"夜に駆", "夜に駆ける", NULL, "X", TRUE},
+        {"helo", "Adele - Hello (Official Video)", "Adele - Hello", "AdeleVEVO", TRUE},
+        {"hello", "Hello - Adele", NULL, "Adele", TRUE},
+        {"adele hello", "Adele - Hello", NULL, "Adele", TRUE},
+        {"kesaria", "Kesariya | Some Singer | Some Film", NULL, "A Label", TRUE},
+        {"coldplay scientist", "The Scientist", NULL, "Coldplay", TRUE},
+        {"blue harbro", "Some Artist - Blue Harbour", NULL, "Some Channel", TRUE},
+        {"weezer", "Weezer", NULL, "Weezer", TRUE},
+        {"adele", "Hello - Adele", NULL, "Adele", FALSE},
+        {"rick astley", "Rick Astley - Hi", NULL, "Rick Astley", FALSE},
+        {"some artist", "Some Artist - Blue Harbour", NULL, "Some Channel", FALSE},
+        {"the", "The End", NULL, "X", FALSE}, {"e", "Hello", NULL, "X", FALSE},
+        {"blue", "Blue Harbour", NULL, "X", FALSE}, {"love me", "Love You", NULL, "X", FALSE},
+        {"yellow", "Fix You", NULL, "Coldplay", FALSE}, {"?!", "Hello", NULL, "X", FALSE},
+        {"one two hello red green blue sky", "Hello", NULL, "X", FALSE},
+        {"hello", "", NULL, NULL, FALSE}};
+    for (guint i = 0; i < G_N_ELEMENTS(s); i++) {
+        if (guess_right(s[i].guess, s[i].title, s[i].brief ? s[i].brief : s[i].title, s[i].artist) == s[i].ok) continue;
+        g_print("wrong: %s for %s\n", s[i].guess, s[i].title);
+        bad++;
+    }
+    g_print("calculator and guesses: %d wrong\n", bad);
     return bad > 0;
 }

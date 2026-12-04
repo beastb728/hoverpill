@@ -1,4 +1,4 @@
-"""A pretend MPRIS player. Logs every method call to stdout."""
+"""A pretend MPRIS player. Takes an art URL and maybe a bus name. Logs every method call to stdout."""
 import sys
 import dbus
 import dbus.service
@@ -8,12 +8,15 @@ from gi.repository import GLib
 PLAYER = "org.mpris.MediaPlayer2.Player"
 DBusGMainLoop(set_as_default=True)
 bus = dbus.SessionBus()
-name = dbus.service.BusName("org.mpris.MediaPlayer2.fake", bus)
+spare = len(sys.argv) > 2
+name = dbus.service.BusName("org.mpris.MediaPlayer2." + (sys.argv[2] if spare else "fake"), bus)
 TRACKS = [("Midnight Drive", "The Example Band"),
           ("A Really Long Song Title That Cannot Possibly Fit In A Pill", "Someone & Others"),
           ("夜に駆ける", "テスト"),
           ("Some Artist - Blue Harbour (Official Video)", "Some Channel"),
           ('Paper Lanterns On The Hill - From "Toy Film 5"', "First Singer, Second Singer")]
+if spare:
+    TRACKS = [("Second Song", "Other Band"), ("Third Song", "Other Band")]
 
 
 class Fake(dbus.service.Object):
@@ -39,7 +42,8 @@ class Fake(dbus.service.Object):
     def GetAll(self, iface): return self.props()
 
     @dbus.service.method(dbus.PROPERTIES_IFACE, "ss", "v")
-    def Get(self, iface, prop): return self.props()[prop]
+    def Get(self, iface, prop):
+        return "Fake Player" if prop == "Identity" and not spare else self.props()[prop]
 
     @dbus.service.signal(dbus.PROPERTIES_IFACE, "sa{sv}as")
     def PropertiesChanged(self, iface, changed, invalidated): pass

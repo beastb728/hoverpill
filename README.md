@@ -20,6 +20,7 @@ CPU core when left alone, and up to about 1% while the mouse moves right next to
 | Click the song | Play / pause |
 | Double-click the song | Next track |
 | Scroll on the song | System volume |
+| Click an app's name above the song | Switch to what that app is playing |
 | Click a clipboard row | Copy it again |
 | Click a row's pin | Keep it across restarts |
 | Click "Write a note…" | Type a line; Enter saves, Esc stops, Ctrl+V pastes |
@@ -31,7 +32,9 @@ CPU core when left alone, and up to about 1% while the mouse moves right next to
 | Click the T button, then drag a box | Copy the text in that part of the screen |
 | Drag anywhere else | Move the pill (it remembers where) |
 
-Works with any player that supports MPRIS, such as Spotify and most browsers.
+Works with any player that supports MPRIS, such as Spotify and most browsers. When two or more
+have something on, their names appear above the song. The one you pick stays until it stops and
+another starts. A browser usually counts as one app, because it reports one tab at a time.
 It hides while an app is fullscreen.
 
 The Ports tab hides the random high ports that apps use privately. Databases and other
@@ -64,8 +67,9 @@ never stored. The list is in `~/.config/hoverpill/distractions` once you change 
 ## Guess the song
 
 Off until you switch it on in settings. Each new song hides its title and cover for 10
-seconds. Type your guess in the note box; most of the title is enough. Click the cover to
-give up.
+seconds. To change that, click the seconds in settings, or scroll on that row (5 to 120).
+Type your guess in the note box. Spelling mistakes, missing small words, another word order
+and about half of the title are all fine. Click the cover to give up.
 
 ## The blob
 
@@ -176,3 +180,4 @@ Remove with `make uninstall`.
 - [x] 0.6: the blob, throwing, wobble, confetti
 - [x] 0.7: settings, focus timer, outfits, guess the song
 - [x] 0.8: send to phone, file actions, one box, focus guard, colours, tickling
+- [x] 0.9: switch between players, forgiving guesses, choose the seconds

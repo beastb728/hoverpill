@@ -32,6 +32,7 @@
 #include <unistd.h>
 
 #include "calc.h"
+#include "guess.h"
 #include "qr.h"
 #include "share.h"
 
@@ -44,6 +45,9 @@
 #define PAD 14
 #define ART 52
 #define NOTE_Y 88
+#define SOURCE_X (PAD + ART + 12)
+#define SOURCES_W 160
+#define SECS_X (PANEL_W - PAD - 78) /* the seconds on the guess row */
 #define HEAD_Y (opt[S_NOTES] ? 120 : 88)
 #define LIST_Y (HEAD_Y + 26)
 #define ROW_H 28
@@ -89,13 +93,12 @@
 #define QR_TIME 300            /* s a code stays up */
 #define GLARE_AFTER 3          /* s on a distracting window */
 #define STOMP_AFTER 20
-#define GUESS_TIME 10          /* s */
 #define GUESS_LABEL "Guess the song"
 
 /* ---------- settings ---------- */
 enum { S_FUN, S_OUTFITS, S_GUESS, S_NOTES, S_CLIP, S_SOUND, S_PORTS, S_SHELF, S_DOWNLOADS,
        S_COMMANDS, S_HOGS, S_GUARD, S_KEY, S_SIZE, S_GLASS, S_SKIN, S_ROWS, /* the rest have no row of their own */
-       S_FOCUS = S_ROWS, S_BIRTHDAY, S_COUNT };
+       S_FOCUS = S_ROWS, S_BIRTHDAY, S_SECS, S_COUNT };
 static const struct { const char *key, *label; int def, values; const char *names[6]; } spec[S_COUNT] = {
     [S_FUN] = {"fun", "Blob and fun", 1, 2, {0}},
     [S_OUTFITS] = {"outfits", "Outfits", 1, 2, {0}},
@@ -115,6 +118,7 @@ static const struct { const char *key, *label; int def, values; const char *name
     [S_SKIN] = {"skin", "Colour", 0, 6, {"Album", "Slime", "Lava", "Galaxy", "Ocean", "Candy"}},
     [S_FOCUS] = {"focus", NULL, 25, 91, {0}},        /* minutes */
     [S_BIRTHDAY] = {"birthday", NULL, 0, 1232, {0}}, /* month * 100 + day */
+    [S_SECS] = {"guess_seconds", NULL, 10, 121, {0}}, /* shown on the guess row */
 };
 static int opt[S_COUNT];
 static double scale = 1;       /* the pill is laid out at 1 and drawn at this */
@@ -149,6 +153,8 @@ static char *owned_text;
 
 typedef struct {
     char *name, *owner, *title, *brief, *artist, *art; /* brief: the title without clutter */
+    char *label, *asked;       /* the app's name; the song last guessed, never asked twice */
+    int label_w;
     gint64 length;
     gboolean playing;
     guint64 stamp;
@@ -156,7 +162,7 @@ typedef struct {
 
 static GDBusConnection *bus;
 static GPtrArray *players;
-static Player *cur;
+static Player *cur, *picked;   /* picked: the one you chose, until it stops and another starts */
 static guint64 stamp_counter;
 static gint64 position;
 static char *art_url, *shown_track;
@@ -244,7 +250,7 @@ static guint focus_id;
 
 static gboolean guessing, note_is_guess;
 static int guess_left, streak;
-static char *guess_title;      /* the song being guessed, or guessed last: never asked twice */
+static char *guess_title;      /* the song being guessed */
 static guint guess_id;
 static char *stash;            /* a note draft, put aside while guessing */
 static gint64 party_until;
@@ -282,7 +288,8 @@ enum { HIT_NONE, HIT_CARD, HIT_PREV, HIT_PLAY, HIT_NEXT, HIT_PAUSE, HIT_CLEAR,
        HIT_ROW, HIT_PIN, HIT_NOTE, HIT_NOTES, HIT_ALERT, HIT_BTN,
        HIT_TAB, HIT_APP, HIT_SLIDER, HIT_PORT, HIT_STOP, HIT_SHELF, HIT_UNSHELF,
        HIT_SCAN, HIT_OFF, HIT_FACE, HIT_GEAR,
-       HIT_DONE, HIT_SET, HIT_TIMER, HIT_REVEAL, HIT_MORE, HIT_DEED };
+       HIT_DONE, HIT_SET, HIT_TIMER, HIT_REVEAL, HIT_MORE, HIT_DEED,
+       HIT_SOURCE, HIT_SECS };
 typedef struct { int kind, row; } Hit;
 
 static void retarget(void);
@@ -378,6 +385,7 @@ static void settings_load(void) {
         }
     }
     if (!g_unlink(plain)) { opt[S_FUN] = 0; settings_save(); } /* how 0.6 stored serious mode */
+    opt[S_SECS] = MAX(opt[S_SECS], 5);
     fun = opt[S_FUN];
     scale = (double[]){0.85, 1, 1.25}[opt[S_SIZE]];
 }
@@ -551,6 +559,36 @@ static void load_position(void) {
 }
 
 /* ---------- hit testing ---------- */
+static gboolean listed(const Player *p) { return p->title && *p->title; }
+
+/* The apps you can switch between, named above the song when there are two or more.
+ * Draws them, or without a cr returns the one at x. */
+static int sources(cairo_t *cr, Hit hot, double at) {
+    int n = 0;
+    for (guint i = 0; i < players->len; i++) n += listed(players->pdata[i]);
+    if (n < 2) return -1;
+    double x = SOURCE_X;
+    for (guint i = 0; i < players->len; i++) {
+        Player *p = players->pdata[i];
+        if (!listed(p)) continue;
+        if (!p->label_w) p->label_w = text_width(p->label, F_SMALL);
+        int w = MIN(p->label_w, MAX(SOURCES_W / n - 10, 8));
+        if (cr) {
+            gboolean on = p == cur || (hot.kind == HIT_SOURCE && hot.row == (int)i);
+            text_at(cr, p->label, F_SMALL, x, 12, w, on ? 1 : 0.5);
+            if (p == cur) {
+                cairo_set_source_rgb(cr, accent[0], accent[1], accent[2]);
+                cairo_rectangle(cr, x, 20, w, 1.5);
+                cairo_fill(cr);
+            }
+        } else if (at >= x - 5 && at < x + w + 5) {
+            return i;
+        }
+        x += w + 10;
+    }
+    return -1;
+}
+
 static Hit hit_test(int wx, int wy) {
     double x0, y0, w, h;
     visible_rect(&x0, &y0, &w, &h);
@@ -572,6 +610,8 @@ static Hit hit_test(int wx, int wy) {
     if (y < 22 && x >= PANEL_W - 73) return (Hit){HIT_TIMER, 0};
     if (fun && y < 22 && x >= PANEL_W - 102) return (Hit){HIT_FACE, 0};
     if (guessing && y >= PAD && y < PAD + ART && x < PAD + ART + 4) return (Hit){HIT_REVEAL, 0};
+    int source = y < 23 ? sources(NULL, (Hit){HIT_NONE, 0}, x) : -1;
+    if (source >= 0) return (Hit){HIT_SOURCE, source};
     if (y < 86) {
         if (cur && y >= 22 && y < 58 && x >= PANEL_W - PAD - 90 && x < PANEL_W - PAD)
             return (Hit){HIT_PREV + (int)((x - (PANEL_W - PAD - 90)) / 30), 0};
@@ -591,7 +631,8 @@ static Hit hit_test(int wx, int wy) {
     }
     int i = (y - LIST_Y) / ROW_H;
     if (i >= list_rows()) return (Hit){HIT_NONE, 0};
-    if (tab == TAB_SETTINGS) return (Hit){HIT_SET, i};
+    if (tab == TAB_SETTINGS)
+        return (Hit){i == S_GUESS && x >= SECS_X && x < SECS_X + 44 ? HIT_SECS : HIT_SET, i};
     if (tab == TAB_ACTIONS) return (Hit){HIT_DEED, i};
     if (tab == TAB_SOUND) return (Hit){x >= SLIDER_X - 8 ? HIT_SLIDER : HIT_APP, i};
     if (tab == TAB_PORTS) {
@@ -823,7 +864,10 @@ static void draw_icons(cairo_t *cr, Hit hot) {
         hint = g_strdup_printf("%d:%02d left, click to stop", left / 60, left % 60);
     }
     if (hint) text_at(cr, hint, F_SMALL, PANEL_W - 78 - text_width(hint, F_SMALL), cy, 0, 0.9);
-    else if (fun) draw_face(cr, PANEL_W - 88, 13, 0.85);
+    else {
+        sources(cr, hot, 0);
+        if (fun) draw_face(cr, PANEL_W - 88, 13, 0.85);
+    }
 
     cairo_new_path(cr); /* text leaves a current point behind */
     cairo_set_line_width(cr, 1.5);
@@ -857,7 +901,7 @@ static void draw_icons(cairo_t *cr, Hit hot) {
 static void draw_settings(cairo_t *cr, Hit hot) {
     for (int i = 0; i < S_ROWS; i++) {
         double cy = LIST_Y + i * ROW_H + ROW_H / 2;
-        if (hot.kind == HIT_SET && hot.row == i) row_highlight(cr, i);
+        if ((hot.kind == HIT_SET || hot.kind == HIT_SECS) && hot.row == i) row_highlight(cr, i);
         text_at(cr, spec[i].label, F_PILL, PAD, cy, 0, 0.95);
         if (spec[i].names[0]) {
             const char *v = spec[i].names[opt[i]];
@@ -865,6 +909,11 @@ static void draw_settings(cairo_t *cr, Hit hot) {
             continue;
         }
         double x = PANEL_W - PAD - 28;
+        if (i == S_GUESS) {
+            g_autofree char *secs = g_strdup_printf("%d s", opt[S_SECS]);
+            text_at(cr, secs, F_PILL, x - 10 - text_width(secs, F_PILL), cy, 0, hot.kind == HIT_SECS ? 1 : 0.7);
+            cairo_new_path(cr);
+        }
         rrect(cr, x, cy - 8, 28, 16, 8);
         if (opt[i]) cairo_set_source_rgb(cr, accent[0] * 0.75, accent[1] * 0.75, accent[2] * 0.75);
         else cairo_set_source_rgba(cr, 1, 1, 1, 0.18);
@@ -2515,7 +2564,7 @@ static void guess_start(void) {
     g_free(guess_title);
     guess_title = g_strdup(cur->title);
     guessing = TRUE;
-    guess_left = GUESS_TIME;
+    guess_left = opt[S_SECS];
     cancel(&guess_id);
     guess_id = g_timeout_add_seconds(1, guess_tick, NULL);
 }
@@ -2525,8 +2574,16 @@ static void guess_stop(void) {
     guessing = FALSE;
 }
 
+static void guess_secs(int secs) {
+    opt[S_SECS] = CLAMP(secs, 5, 120);
+    if (guessing) guess_left = opt[S_SECS];
+    settings_save();
+    redraw();
+}
+
 static void guess_end(gboolean right) {
     guess_stop();
+    if (cur) { g_free(cur->asked); cur->asked = g_strdup(cur->title); }
     streak = right ? streak + 1 : 0;
     if (right) { mood_set(M_HAPPY, 4000); confetti(); }
     const char *title = cur ? cur->title : "";
@@ -2536,35 +2593,11 @@ static void guess_end(gboolean right) {
     redraw();
 }
 
-/* Letters and digits only, without accents. */
-static char *plain(const char *text) {
-    g_autofree char *split = g_utf8_normalize(text, -1, G_NORMALIZE_ALL);
-    g_autofree char *low = g_utf8_casefold(split ? split : text, -1);
-    GString *out = g_string_new(NULL);
-    for (const char *c = low; *c; c = g_utf8_next_char(c))
-        if (g_unichar_isalnum(g_utf8_get_char(c))) g_string_append_unichar(out, g_utf8_get_char(c));
-    return g_string_free(out, FALSE);
-}
-
-static gboolean guess_matches(const char *guess, const char *title) {
-    g_autofree char *g = plain(guess), *t = plain(title);
-    if (!*g || !*t) return FALSE;
-    /* most of the title is good enough */
-    return !strcmp(g, t) || (strstr(t, g) && g_utf8_strlen(g, -1) * 10 >= g_utf8_strlen(t, -1) * 6);
-}
-
-static gboolean guess_right(const char *guess) {
-    if (!cur) return FALSE;
-    const char *dash = strstr(cur->brief, " - "); /* videos are often "Artist - Song" */
-    return guess_matches(guess, cur->title) || guess_matches(guess, cur->brief) ||
-           (dash && guess_matches(guess, dash + 3));
-}
-
 /* ---------- media players (MPRIS) ---------- */
 static void player_free(gpointer p) {
     Player *pl = p;
     g_free(pl->name); g_free(pl->owner); g_free(pl->title); g_free(pl->brief);
-    g_free(pl->artist); g_free(pl->art);
+    g_free(pl->artist); g_free(pl->art); g_free(pl->label); g_free(pl->asked);
     g_free(pl);
 }
 
@@ -2666,10 +2699,9 @@ static void load_art(const char *url) {
     }
 }
 
-static void got_position(GObject *src, GAsyncResult *res, gpointer u) {
-    (void)u;
+static void got_position(GObject *src, GAsyncResult *res, gpointer from) {
     g_autoptr(GVariant) r = g_dbus_connection_call_finish(G_DBUS_CONNECTION(src), res, NULL);
-    if (!r) return;
+    if (!r || from != cur) return; /* switched since */
     g_autoptr(GVariant) v = NULL;
     g_variant_get(r, "(v)", &v);
     if (g_variant_is_of_type(v, G_VARIANT_TYPE_INT64)) position = g_variant_get_int64(v);
@@ -2681,7 +2713,7 @@ static gboolean tick(gpointer u) {
         g_dbus_connection_call(bus, cur->name, MPRIS_PATH, PROPS, "Get",
                                g_variant_new("(ss)", MPRIS_PLAYER, "Position"),
                                G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, 1000,
-                               NULL, got_position, NULL);
+                               NULL, got_position, cur);
     if (u) tab_refresh();
     if (phase) redraw();
     return G_SOURCE_CONTINUE;
@@ -2691,24 +2723,31 @@ static void choose_player(void) {
     Player *best = NULL;
     for (guint i = 0; i < players->len; i++) {
         Player *p = players->pdata[i];
-        if (!p->title || !*p->title) continue;
+        if (!listed(p)) continue;
         if (!best || p->playing > best->playing ||
             (p->playing == best->playing && p->stamp > best->stamp))
             best = p;
     }
-    cur = best;
+    if (picked && listed(picked)) best = picked;
+    static Player *before;     /* only compared, never read */
+    gboolean switched = best != before;
+    cur = before = best;
     load_art(cur ? cur->art : NULL);
     g_autofree char *track = cur ? g_strconcat(cur->title, "\n", cur->artist, NULL) : NULL;
     /* Browsers change the song in pieces: paused, the new title, then the artist, then playing.
      * So a title is hidden the moment it changes, but only announced once it plays. */
     static char *announced;
-    if (g_strcmp0(track, shown_track)) {
-        gboolean first = !shown_track;
+    if (switched || g_strcmp0(track, shown_track)) {
         position = 0;
         g_free(shown_track);
         shown_track = g_strdup(track);
-        if (!cur) guess_stop();
-        else if (opt[S_GUESS] && (cur->playing || !first) && g_strcmp0(cur->title, guess_title)) guess_start();
+        /* when only the artist changed, the guess goes on */
+        if (!cur || !guessing || g_strcmp0(cur->title, guess_title)) {
+            guess_stop();
+            /* don't ask about something that was sitting there paused */
+            if (cur && opt[S_GUESS] && (cur->playing || !switched) && g_strcmp0(cur->title, cur->asked))
+                guess_start();
+        }
     }
     if (cur && cur->playing && g_strcmp0(track, announced)) {
         g_free(announced);
@@ -2728,7 +2767,10 @@ static void apply_props(Player *p, GVariant *dict) {
     const char *status;
     if (g_variant_lookup(dict, "PlaybackStatus", "&s", &status)) {
         gboolean now = !strcmp(status, "Playing");
-        if (now && !p->playing) p->stamp = ++stamp_counter;
+        if (now && !p->playing) {
+            p->stamp = ++stamp_counter;
+            if (picked && picked != p && !picked->playing && !expanded) picked = NULL;
+        }
         p->playing = now;
     }
     g_autoptr(GVariant) md = g_variant_lookup_value(dict, "Metadata", G_VARIANT_TYPE_VARDICT);
@@ -2766,12 +2808,43 @@ static void got_all(GObject *src, GAsyncResult *res, gpointer u) {
     choose_player();
 }
 
+/* "Brave" for org.mpris.MediaPlayer2.brave.instance4102, until the app gives a better name. */
+static void player_label(Player *p, const char *name) {
+    g_autofree char *base = g_strndup(name, strcspn(name, "."));
+    *base = g_ascii_toupper(*base);
+    g_clear_pointer(&p->label, g_free);
+    char *label = g_strdup(base);
+    for (int n = 2; ; n++) {   /* two copies of one app get a number */
+        gboolean taken = FALSE;
+        for (guint i = 0; i < players->len; i++)
+            taken |= !g_strcmp0(((Player *)players->pdata[i])->label, label);
+        if (!taken) break;
+        g_free(label);
+        label = g_strdup_printf("%s %d", base, n);
+    }
+    p->label = label;
+    p->label_w = 0;
+}
+
+static void got_identity(GObject *src, GAsyncResult *res, gpointer u) {
+    g_autofree char *name = u;
+    g_autoptr(GVariant) r = g_dbus_connection_call_finish(G_DBUS_CONNECTION(src), res, NULL);
+    g_autoptr(GVariant) v = NULL;
+    Player *p = find_player(name, NULL);
+    if (!r || !p) return;
+    g_variant_get(r, "(v)", &v);
+    if (!g_variant_is_of_type(v, G_VARIANT_TYPE_STRING)) return;
+    g_autofree char *id = preview(g_variant_get_string(v, NULL));
+    if (*id) { player_label(p, id); redraw(); }
+}
+
 static void set_player_owner(const char *name, const char *owner) {
     if (!g_str_has_prefix(name, MPRIS ".") || !strcmp(name, MPRIS ".playerctld")) return;
     Player *p = find_player(name, NULL);
     if (!owner || !*owner) {
         if (!p) return;
         if (p == cur) cur = NULL;
+        if (p == picked) picked = NULL;
         g_ptr_array_remove(players, p);
         choose_player();
         return;
@@ -2780,6 +2853,10 @@ static void set_player_owner(const char *name, const char *owner) {
         p = g_new0(Player, 1);
         p->name = g_strdup(name);
         g_ptr_array_add(players, p);
+        player_label(p, name + strlen(MPRIS "."));
+        g_dbus_connection_call(bus, name, MPRIS_PATH, PROPS, "Get", g_variant_new("(ss)", MPRIS, "Identity"),
+                               G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, 3000, NULL,
+                               got_identity, g_strdup(name));
     }
     g_free(p->owner);
     p->owner = g_strdup(owner);
@@ -3264,7 +3341,7 @@ static void note_save(void) {
     g_strstrip(note->str);
     note->len = strlen(note->str);
     if (note_is_guess) {
-        if (guessing && note->len && !guess_right(note->str)) {
+        if (guessing && note->len && !(cur && guess_right(note->str, cur->title, cur->brief, cur->artist))) {
             g_string_truncate(note, 0);
             wobble(-12);
             show_toast(g_strdup("Nope, try again"), 1500);
@@ -4010,7 +4087,7 @@ static void setting_click(int i) {
     opt[i] = (opt[i] + 1) % spec[i].values;
     if (i == S_FUN) fun_set(opt[i]);
     if (i == S_GUESS && opt[i]) { guess_start(); redraw(); } /* starting with this song */
-    if (i == S_GUESS && !opt[i]) { guess_stop(); g_clear_pointer(&guess_title, g_free); }
+    if (i == S_GUESS && !opt[i]) guess_stop();
     if (i == S_CLIP && !opt[i]) g_ptr_array_set_size(hist, 0);
     if (i == S_DOWNLOADS) downloads_watch(opt[i]);
     if (i == S_HOGS) hogs_watch(opt[i]);
@@ -4067,6 +4144,18 @@ static void on_click(Hit h, Time t) {
         break;
     case HIT_SET: setting_click(h.row); break;
     case HIT_TIMER: focus_toggle(); break;
+    case HIT_SECS: {
+        static const int steps[] = {5, 10, 15, 20, 30, 60};
+        guint i = 0;
+        while (i < G_N_ELEMENTS(steps) && steps[i] <= opt[S_SECS]) i++;
+        guess_secs(steps[i % G_N_ELEMENTS(steps)]);
+        break;
+    }
+    case HIT_SOURCE:
+        if (click_id) { cancel(&click_id); single_click(NULL); } /* meant for the app before */
+        picked = players->pdata[h.row];
+        choose_player();
+        break;
     case HIT_REVEAL: guess_end(FALSE); break;
     case HIT_APP: app_mute(h.row); break;
     case HIT_SCAN: scan_start(t); break;
@@ -4298,7 +4387,9 @@ static void on_event(XEvent *e) {
                 if (!phase) opt[S_FOCUS] = CLAMP(opt[S_FOCUS] + step, 5, 90);
                 settings_save();
                 redraw();
-            } else if (h.kind <= HIT_NEXT || h.kind == HIT_FACE) {
+            } else if (h.row == S_GUESS && (h.kind == HIT_SET || h.kind == HIT_SECS)) {
+                guess_secs(opt[S_SECS] + step);
+            } else if (h.kind <= HIT_NEXT || h.kind == HIT_FACE || h.kind == HIT_SOURCE) {
                 vol_steps += e->xbutton.button == 4 ? 1 : -1;
                 if (!vol_id) vol_id = g_timeout_add(40, volume_flush, NULL);
             }

@@ -1,11 +1,11 @@
-VERSION = 0.8.4
+VERSION = 0.9.0
 PKGS    = x11 xext xfixes xrandr cairo-xlib pangocairo gdk-pixbuf-2.0 gio-2.0 gio-unix-2.0
 CFLAGS ?= -O2 -g
 PREFIX ?= $(HOME)/.local
 MENU = $(HOME)/.local/share/applications/hoverpill.desktop
 AUTOSTART = $(HOME)/.config/autostart/hoverpill.desktop
 
-hoverpill: src/hoverpill.c src/qr.h src/calc.h src/share.h Makefile
+hoverpill: src/hoverpill.c src/qr.h src/calc.h src/guess.h src/share.h Makefile
 	$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -DVERSION='"$(VERSION)"' \
 		$(shell pkg-config --cflags $(PKGS)) $< -o $@ \
 		$(LDFLAGS) -Wl,--as-needed $(shell pkg-config --libs $(PKGS)) -lm
