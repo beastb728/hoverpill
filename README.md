@@ -41,7 +41,7 @@ The Ports tab hides the random high ports that apps use privately. Databases and
 servers run by the system are listed without Stop, and clicking one copies its address.
 Stop asks twice, then asks the program to quit.
 
-The shelf holds up to 12 items until hoverpill restarts. It remembers where files are and
+The shelf holds up to 12 items, and keeps them when hoverpill restarts. It remembers where files are and
 never moves or deletes them, so an item stops working if you move its file. An item leaves
 the shelf once another app takes it.
 
@@ -71,6 +71,13 @@ seconds. To change that, click the seconds in settings, or scroll on that row (5
 Type your guess in the note box. Spelling mistakes, missing small words, another word order
 and about half of the title are all fine. Click the cover to give up.
 
+## Lyrics
+
+Off until you switch it on in settings. The pill shows each line as it's sung, for songs that
+[lrclib.net](https://lrclib.net) has timed lyrics for. To find them, the title and artist of
+everything you play for more than a second is sent there, videos in the browser included
+(unless they're over 12 minutes). Nothing else is sent.
+
 ## The blob
 
 The pill is alive. It watches your mouse when it's near, bobs along for a few beats when a
@@ -84,13 +91,22 @@ fails, and eats what you drop on it.
 - **Confetti:** when a command that took a minute or more works, or one works after a failure.
 - **Outfits:** headphones while music plays, glasses while you focus, a nightcap for naps, a
   Santa hat in December. Type `birthday 14 march` in the note box for a party hat that day.
+  It also wears a hard hat while a local server of yours runs, a cape for half an hour after 45
+  minutes of focus, and pyjamas from 1 to 5 am. Click Outfits in settings to pick a wizard,
+  pirate, crown, chef, cowboy or detective hat, or a surprise one each day.
+- **Windows:** let go of it on the top edge of a window and it sits there, riding along when the
+  window moves. When the window closes or hides, it falls off and goes back where it lives.
+- **Picky eater:** pictures make it starry-eyed, archives fill its cheeks, and anything over
+  500 MB makes it burp.
+- **A friend:** when two apps play at once, a second blob stands next to it. Click the friend to
+  switch to the other app.
 - **Serious mode:** right-click the pill, or the song in the panel, to turn all of this off.
   Right-click again to bring it back.
 
 ## Turning it off and on
 
 Off means the program quits. Nothing keeps running, and it stays off after a restart until
-you turn it on again. The shelf and copy history are emptied; pins and notes are kept.
+you turn it on again. The copy history is emptied; the shelf, pins and notes are kept.
 
 - **Off:** the power button in the corner of the panel, or `hoverpill --off`
 - **On:** open Hoverpill from your apps menu, or `hoverpill --on`
@@ -107,6 +123,10 @@ Hover over a shelf row and click its dots for things to do with it:
 
 Results are new files next to the originals, and land on the shelf. Nothing is overwritten.
 
+**From phone** on the Shelf tab goes the other way: scan the code, choose photos or files on the
+phone, and they land on the shelf. They are saved in `From phone` in your downloads folder. The
+same small server does this, only while the code is up.
+
 ## One box
 
 Press Ctrl+Alt+B, or run `hoverpill --type`, and type. Other shortcuts are in settings, which
@@ -118,9 +138,17 @@ Enter will do:
 | `(23+2)*47` | Copy the answer |
 | `firefox` | Open an app |
 | `25m` or `1h` | Start a focus timer |
+| `sleep 30m`, `sleep off` | Fade the music out and pause it after a while |
+| `paste 3`, `paste off` | Paste the last 3 copies one after another, in the order you copied them |
 | `block steam`, `unblock reddit` | Change what the focus guard watches for |
 | `birthday 14 march` | Get a party hat that day |
 | Anything else, or `note ...` | Save a note |
+
+Typing also searches the last 50 things you copied, while the Clipboard tab is open. Press the down
+arrow to pick one and Enter to copy it, or click it.
+
+With `paste 3`, each paste moves on to the next copy a moment later. Leave about half a second
+between pastes. Copying something new ends it.
 
 ## Pop-ups
 
@@ -156,15 +184,16 @@ Remove with `make uninstall`.
 
 ## Privacy
 
-- Clipboard history is the last 6 text items, in memory only. **Pause** stops recording.
+- Clipboard history is the last 50 text items, in memory only. The panel shows 6. **Pause** stops recording.
 - Copies that a password manager marks as secret are skipped. Not all of them do this.
 - Pinned snippets are saved as plain text in `~/.config/hoverpill/pins`, readable only
   by you. Don't pin passwords.
-- The shelf is in memory only. Scanned text goes to the clipboard and its history; the
+- The shelf is saved in `~/.config/hoverpill/shelf`, readable only by you. That includes text you
+  drop on it. Scanned text goes to the clipboard and its history; the
   picture is never saved.
 - Notes are plain text, in a file only you can read.
-- Network use: downloading album covers when a player gives a web link, and serving what you
-  choose to your phone while its QR code is up. Nothing else.
+- Network use: downloading album covers when a player gives a web link, sending files to or from
+  your phone while a QR code is up, and looking up lyrics if you switch that on. Nothing else.
 
 ## Test
 
@@ -181,3 +210,4 @@ Remove with `make uninstall`.
 - [x] 0.7: settings, focus timer, outfits, guess the song
 - [x] 0.8: send to phone, file actions, one box, focus guard, colours, tickling
 - [x] 0.9: switch between players, forgiving guesses, choose the seconds
+- [x] 0.10: lyrics, sleep timer, copy search, paste in order, from phone, hats, sitting on windows, a friend

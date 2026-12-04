@@ -1,14 +1,20 @@
-/* Serves a few files, or some text, to a phone on the same network. Exists only while a QR
- * code is showing. Plain HTTP: anyone who has the random address can fetch it until then. */
+/* Serves a few files, or some text, to a phone on the same network, or takes files from it. Exists
+ * only while a QR code is showing. Plain HTTP: anyone who has the random address can fetch it until then. */
+#include <errno.h>
 #include <fcntl.h>
 #include <gio/gio.h>
 #include <gio/gunixinputstream.h>
 #include <glib/gstdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
-typedef struct { char *token, *text; GStrv paths; GSourceFunc sent; } Share;
+typedef struct {
+    char *token, *text, *into; /* into: a folder to receive files in, instead of sending */
+    GStrv paths;
+    GSourceFunc sent;          /* given the new file's path when receiving */
+} Share;
 
 static GSocketService *share_service;
 
@@ -17,6 +23,7 @@ static void share_free(gpointer p, GClosure *c) {
     Share *s = p;
     g_free(s->token);
     g_free(s->text);
+    g_free(s->into);
     g_strfreev(s->paths);
     g_free(s);
 }
@@ -60,6 +67,70 @@ static void share_file(Share *s, GOutputStream *out, const char *path, gboolean 
         g_idle_add(s->sent, NULL); /* back to the main thread */
 }
 
+/* A name from outside, made safe: one plain file name, not hidden. */
+static char *share_name(const char *escaped, gsize len) {
+    g_autofree char *raw = g_strndup(escaped, len), *name = g_uri_unescape_string(raw, NULL);
+    g_autofree char *ok = g_utf8_make_valid(name ? name : "", -1);
+    for (char *c = ok; *c; c++) if (*c == '/' || *c == '\\' || g_ascii_iscntrl(*c)) *c = '_';
+    char *start = ok;
+    while (*start == '.' || *start == ' ') start++;
+    gsize n = strlen(start);
+    if (n > 180) for (start += n - 180; (*start & 0xC0) == 0x80;) start++; /* the end has the extension */
+    return g_strdup(*start ? start : "file");
+}
+
+static int share_create(const char *dir, const char *name, char **path) { /* never overwrites */
+    const char *dot = strrchr(name, '.');
+    int stem = dot && dot > name ? dot - name : (int)strlen(name);
+    for (int i = 1; i < 1000; i++) {
+        g_autofree char *tail = i > 1 ? g_strdup_printf("-%d", i) : g_strdup("");
+        g_autofree char *full = g_strdup_printf("%s/%.*s%s%s", dir, stem, name, tail, name + stem);
+        int fd = open(full, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644);
+        if (fd >= 0) { *path = g_steal_pointer(&full); return fd; }
+        if (errno != EEXIST) return -1;
+    }
+    return -1;
+}
+
+/* head is the request so far; its body starts at body and n bytes of that are here already. */
+static void share_take(Share *s, GInputStream *in, GOutputStream *out, const char *name, gsize name_len,
+                       const char *head, const char *body, gsize n) {
+    g_autofree char *low = g_ascii_strdown(head, body - head), *path = NULL;
+    char *len = strstr(low, "\r\ncontent-length:");
+    struct statvfs disk;
+    guint64 left = len ? g_ascii_strtoull(len + 17, NULL, 10) : 0, spare = 200 << 20;
+    if (!len || n > left) { share_page(out, "400 Bad Request", "That didn't work.", FALSE); return; }
+    g_mkdir_with_parents(s->into, 0755);
+    if (statvfs(s->into, &disk) || (guint64)disk.f_bavail * disk.f_frsize < spare ||
+        left > (guint64)disk.f_bavail * disk.f_frsize - spare) {
+        share_page(out, "507 Insufficient Storage", "Not enough space.", FALSE);
+        return;
+    }
+    g_autofree char *safe = share_name(name, name_len);
+    int fd = share_create(s->into, safe, &path);
+    gboolean ok = fd >= 0 && write(fd, body, n) == (gssize)n;
+    g_autofree char *buf = g_malloc(65536);
+    for (left -= n; ok && left;) {
+        gssize got = g_input_stream_read(in, buf, MIN(left, 65536), NULL, NULL);
+        ok = got > 0 && write(fd, buf, got) == got;
+        if (ok) left -= got;
+    }
+    if (fd >= 0 && close(fd)) ok = FALSE;
+    if (!ok && path) unlink(path);
+    share_page(out, ok ? "200 OK" : "500 Internal Server Error", ok ? "Got it" : "That didn't work.", FALSE);
+    if (ok) g_idle_add(s->sent, g_steal_pointer(&path)); /* back to the main thread, which frees it */
+}
+
+static const char share_form[] = "<h3>Send to your computer</h3><input id=f type=file multiple hidden>"
+    "<button onclick='f.click()'>Choose photos or files</button><p id=p></p><script>"
+    "f.onchange=async()=>{let a=[...f.files],k=0;for(const x of a){k++;"
+    "const ok=await new Promise(done=>{const r=new XMLHttpRequest;"
+    "r.open('POST',location.pathname+'/'+encodeURIComponent(x.name));"
+    "r.upload.onprogress=e=>p.textContent='Sending '+k+' of '+a.length+': '+Math.round(100*e.loaded/(e.total||1))+'%';"
+    "r.onload=()=>done(r.status==200);r.onerror=()=>done(false);r.send(x)});"
+    "if(!ok){p.textContent='Could not send '+x.name;return}}"
+    "p.textContent='Sent '+a.length+(a.length>1?' files':' file')+'. You can choose more.';f.value=''}</script>";
+
 /* Runs in its own short-lived thread, and only reads from s. */
 static gboolean share_serve(GThreadedSocketService *svc, GSocketConnection *c, GObject *src, gpointer p) {
     (void)svc; (void)src;
@@ -78,12 +149,19 @@ static gboolean share_serve(GThreadedSocketService *svc, GSocketConnection *c, G
         if (n == sizeof req - 1) return TRUE;
     }
     gboolean head = g_str_has_prefix(req, "HEAD /");
-    char *path = head ? req + 6 : g_str_has_prefix(req, "GET /") ? req + 5 : NULL;
+    gboolean post = s->into && g_str_has_prefix(req, "POST /");
+    char *path = head || post ? req + 6 : g_str_has_prefix(req, "GET /") ? req + 5 : NULL;
     gsize tl = strlen(s->token);
     if (!path || strncmp(path, s->token, tl) || (path[tl] != ' ' && path[tl] != '/')) {
         share_page(out, "404 Not Found", "Nothing here.", head);
         return TRUE;
     }
+    if (post) {
+        char *name = path + tl + (path[tl] == '/'), *body = strstr(req, "\r\n\r\n") + 4;
+        share_take(s, in, out, name, strcspn(name, " ?\r\n"), req, body, req + n - body);
+        return TRUE;
+    }
+    if (s->into) { share_page(out, "200 OK", share_form, head); return TRUE; }
     if (s->text) {
         g_autofree char *safe = g_markup_escape_text(s->text, -1);
         g_autofree char *body = g_strdup_printf("<textarea id=t>%s</textarea><button onclick=\"t.select();"
@@ -128,8 +206,8 @@ static char *share_address(void) {
                : NULL;
 }
 
-/* Shares text, or files if text is NULL. Returns the address to open, or NULL without a network. */
-static char *share_start(GStrv paths, const char *text, GSourceFunc sent) {
+/* Shares text, or files if text is NULL, or takes files if into is a folder. Returns the address to open, or NULL without a network. */
+static char *share_start(GStrv paths, const char *text, const char *into, GSourceFunc sent) {
     share_stop();
     g_autofree char *ip = share_address();
     if (!ip) return NULL;
@@ -152,7 +230,8 @@ static char *share_start(GStrv paths, const char *text, GSourceFunc sent) {
     g_strdelimit(s->token, "+", '-');
     g_strdelimit(s->token, "/", '_');
     s->text = g_strdup(text);
-    s->paths = text ? NULL : g_strdupv(paths);
+    s->into = g_strdup(into);
+    s->paths = text || into ? NULL : g_strdupv(paths);
     s->sent = sent;
     char *url = g_strdup_printf("http://%s:%u/%s", ip,
                                 g_inet_socket_address_get_port(G_INET_SOCKET_ADDRESS(bound)), s->token);

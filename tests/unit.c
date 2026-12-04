@@ -1,6 +1,7 @@
 /* Checks the calculator and song guesses, and prints QR codes as images for tests/qr_read.py to read back. */
 #include "calc.h"
 #include "guess.h"
+#include "lyrics.h"
 #include "qr.h"
 
 int main(int argc, char **argv) {
@@ -64,6 +65,19 @@ int main(int argc, char **argv) {
         g_print("wrong: %s for %s\n", s[i].guess, s[i].title);
         bad++;
     }
-    g_print("calculator and guesses: %d wrong\n", bad);
+    const char *json = "[{\"name\":\"a \\\"syncedLyrics\\\": {\",\"duration\":300,\"syncedLyrics\":\"[00:01.00] far\"},"
+        "{\"duration\":181.0,\"plainLyrics\":\"x\",\"syncedLyrics\":\"[00:05.50] two\\n[00:01.00][01:02.03] caf\\u00e9 \\ud83c\\udfb5\\n[ar:x]\\n[00:09.00]\"},"
+        "{\"duration\":180,\"syncedLyrics\":null}]";
+    GArray *a = lyrics_pick(json, 180);
+#define LINE(i) g_array_index(a, Line, i)
+    if (!a || a->len != 4 || LINE(0).ms != 1000 || strcmp(LINE(0).text, "café 🎵") || LINE(1).ms != 5500 ||
+        strcmp(LINE(1).text, "two") || *LINE(2).text || LINE(3).ms != 62030) { g_print("wrong: lyrics\n"); bad++; }
+    if (a) g_array_unref(a);
+    if (lyrics_pick(json, 240) || lyrics_pick("[]", 0) || lyrics_pick("[{\"syncedLyrics\":\"[00:", 0) ||
+        lyrics_pick("\"\\u12", 0)) { g_print("wrong: lyrics from nothing\n"); bad++; }
+    g_autofree char *u1 = lyrics_url("Some Artist - Blue Harbour", "Channel"), *u2 = lyrics_url("Yellow", "Coldplay, X");
+    if (!g_str_has_suffix(u1, "?q=Some%20Artist%20Blue%20Harbour") && !strstr(u1, "Blue%20Harbour")) { g_print("wrong: %s\n", u1); bad++; }
+    if (!g_str_has_suffix(u2, "track_name=Yellow&artist_name=Coldplay")) { g_print("wrong: %s\n", u2); bad++; }
+    g_print("calculator, guesses and lyrics: %d wrong\n", bad);
     return bad > 0;
 }

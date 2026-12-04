@@ -1,5 +1,6 @@
 """A pretend MPRIS player. Takes an art URL and maybe a bus name. Logs every method call to stdout."""
 import sys
+import time
 import dbus
 import dbus.service
 from dbus.mainloop.glib import DBusGMainLoop
@@ -9,6 +10,7 @@ PLAYER = "org.mpris.MediaPlayer2.Player"
 DBusGMainLoop(set_as_default=True)
 bus = dbus.SessionBus()
 spare = len(sys.argv) > 2
+START = time.time()
 name = dbus.service.BusName("org.mpris.MediaPlayer2." + (sys.argv[2] if spare else "fake"), bus)
 TRACKS = [("Midnight Drive", "The Example Band"),
           ("A Really Long Song Title That Cannot Possibly Fit In A Pill", "Someone & Others"),
@@ -26,7 +28,7 @@ class Fake(dbus.service.Object):
         title, artist = TRACKS[self.i]
         return dbus.Dictionary({
             "PlaybackStatus": "Playing" if self.playing else "Paused",
-            "Position": dbus.Int64(60_000_000),
+            "Position": dbus.Int64(int((time.time() - START) * 1e6) if spare else 60_000_000),
             "Metadata": dbus.Dictionary({
                 "xesam:title": title, "xesam:artist": dbus.Array([artist], signature="s"),
                 "mpris:artUrl": sys.argv[1],
@@ -52,6 +54,11 @@ class Fake(dbus.service.Object):
     def PlayPause(self):
         self.playing = not self.playing
         self.changed("PlayPause")
+
+    @dbus.service.method(PLAYER)
+    def Pause(self):
+        self.playing = False
+        self.changed("Pause")
 
     @dbus.service.method(PLAYER)
     def Next(self):

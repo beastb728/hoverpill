@@ -1,7 +1,7 @@
 /* hoverpill - a tiny floating pill for X11: current song + clipboard history.
  *
  * Nearly everything is event driven. The timers are short animations, a slow
- * check of where the mouse is so the blob can look at it, a
+ * check of where the mouse is so the blob can look at it, one wake-up per line of lyrics, a
  * once-a-second position refresh while the panel is open, and a cheap look at
  * CPU and memory every 15 seconds. */
 #include <X11/Xatom.h>
@@ -33,6 +33,7 @@
 
 #include "calc.h"
 #include "guess.h"
+#include "lyrics.h"
 #include "qr.h"
 #include "share.h"
 
@@ -41,6 +42,7 @@
 #define PILL_EMPTY_W 48
 #define PILL_TEXT_MAX 150      /* resting */
 #define PILL_TOAST_MAX 215     /* briefly, when something happens */
+#define PILL_LYRIC_W 308       /* never changes, so a new line is one repaint and no animation */
 #define PANEL_W 340
 #define PAD 14
 #define ART 52
@@ -51,7 +53,8 @@
 #define HEAD_Y (opt[S_NOTES] ? 120 : 88)
 #define LIST_Y (HEAD_Y + 26)
 #define ROW_H 28
-#define MAX_HIST 6
+#define MAX_HIST 6             /* shown */
+#define KEEP_HIST 50           /* kept, for searching */
 #define MAX_PINS 6
 #define WIN_H (146 + S_ROWS * ROW_H + PAD) /* settings is the tallest page */
 #define MAX_CLIP (64 * 1024)
@@ -93,15 +96,22 @@
 #define QR_TIME 300            /* s a code stays up */
 #define GLARE_AFTER 3          /* s on a distracting window */
 #define STOMP_AFTER 20
+#define FRIEND_R 11            /* the second blob, when two apps play */
+#define PERCH_REACH 16         /* px from a window's top edge that still counts as on it */
+#define CAPE_MINS 45           /* a focus session this long earns a cape */
+#define CAPE_TIME 1800         /* s */
+#define FADE_STEPS 10
+#define PASTE_GRACE 400        /* ms after a copy in which clipboard managers come and look at it */
 #define GUESS_LABEL "Guess the song"
 
 /* ---------- settings ---------- */
 enum { S_FUN, S_OUTFITS, S_GUESS, S_NOTES, S_CLIP, S_SOUND, S_PORTS, S_SHELF, S_DOWNLOADS,
-       S_COMMANDS, S_HOGS, S_GUARD, S_KEY, S_SIZE, S_GLASS, S_SKIN, S_ROWS, /* the rest have no row of their own */
+       S_COMMANDS, S_HOGS, S_GUARD, S_KEY, S_SIZE, S_GLASS, S_SKIN, S_LYRICS, S_ROWS, /* the rest have no row of their own */
        S_FOCUS = S_ROWS, S_BIRTHDAY, S_SECS, S_COUNT };
-static const struct { const char *key, *label; int def, values; const char *names[6]; } spec[S_COUNT] = {
+static const struct { const char *key, *label; int def, values; const char *names[9]; } spec[S_COUNT] = {
     [S_FUN] = {"fun", "Blob and fun", 1, 2, {0}},
-    [S_OUTFITS] = {"outfits", "Outfits", 1, 2, {0}},
+    [S_OUTFITS] = {"outfits", "Outfits", 1, 9, {"Off", "On", "Surprise me", "Wizard", "Pirate", "Crown",
+                  "Chef", "Cowboy", "Detective"}},
     [S_GUESS] = {"guess", "Guess the song", 0, 2, {0}},
     [S_NOTES] = {"notes", "Notes and text from screen", 1, 2, {0}},
     [S_CLIP] = {"clipboard", "Clipboard history", 1, 2, {0}},
@@ -116,6 +126,7 @@ static const struct { const char *key, *label; int def, values; const char *name
     [S_SIZE] = {"size", "Size", 1, 3, {"Small", "Normal", "Large"}},
     [S_GLASS] = {"glass", "See-through", 1, 3, {"Less", "Normal", "More"}},
     [S_SKIN] = {"skin", "Colour", 0, 6, {"Album", "Slime", "Lava", "Galaxy", "Ocean", "Candy"}},
+    [S_LYRICS] = {"lyrics", "Lyrics, from lrclib.net", 0, 2, {0}},
     [S_FOCUS] = {"focus", NULL, 25, 91, {0}},        /* minutes */
     [S_BIRTHDAY] = {"birthday", NULL, 0, 1232, {0}}, /* month * 100 + day */
     [S_SECS] = {"guess_seconds", NULL, 10, 121, {0}}, /* shown on the guess row */
@@ -132,7 +143,8 @@ static cairo_surface_t *surf;
 static Atom D_AWARE, D_ENTER, D_POSITION, D_STATUS, D_LEAVE, D_DROP, D_FINISHED, D_SELECTION,
     D_TYPES, D_COPY, A_URIS, A_PLAIN, A_DROPPED;
 static Atom A_WMNAME, A_NOTE, A_CLIPBOARD, A_TARGETS, A_UTF8, A_TEXT_UTF8, A_PROP, A_PWHINT,
-    A_ACTIVE, A_STATE, A_FULLSCREEN, A_WORKAREA;
+    A_ACTIVE, A_STATE, A_FULLSCREEN, A_WORKAREA,
+    A_HIDDEN, A_DESKTOP, A_WM_DESKTOP, A_CLIENTS, A_FRAME, A_SHADOW;
 
 static int pill_cx, pill_y;    /* pill centre x and top y, in screen pixels */
 static int win_x, win_y;
@@ -220,15 +232,13 @@ static GPtrArray *shelf;
 static Item *press_item;
 static gboolean drop_over;     /* something is being dragged over the pill */
 
-static gboolean off_sure;      /* asked before emptying the shelf */
-
 static gboolean scanning;      /* picking a piece of screen to read */
 
 /* The blob. Moods that pass go in `mood`; the rest follow from what's going on. */
 typedef enum { M_AWAKE, M_HAPPY, M_SLEEP, M_SWEAT, M_FAINT, M_OPEN, M_CHOMP, M_ANNOYED,
-               M_GIGGLE } Mood;
+               M_GIGGLE, M_STAR, M_PUFF, M_BURP } Mood;
 static gboolean fun = TRUE, asleep, blinking, sweating;
-static Mood mood;
+static Mood mood, mood_next;   /* next: what it thinks of what it just ate */
 static int test_mood = -1, nap = NAP;
 static guint mood_id, gaze_id, bob_id, home_id;
 static int bobs, pokes;
@@ -238,7 +248,32 @@ static gint64 mood_at, active_at, moved_at, blink_at, poked_at, huff_until;
 static double wob, wob_v;      /* jelly: + is wide and flat, - is tall and thin */
 static gboolean flying, homing, huff, caught;
 static double fly_x, fly_y, fly_vx, fly_vy;
-static int home_cx, bounces;
+static int home_cx, home_cy, bounces;
+static gboolean falling;       /* flying, with gravity */
+
+/* Sitting on a window. rest is where the pill really lives, and goes back to afterwards. */
+static Window perch_win, perch_top; /* the app's window, and the frame around it that moves */
+static int perch_dx, rest_x, rest_y;
+static guint perch_id;
+
+static Player *buddy;          /* another app that is playing: the second blob */
+static int hour_now = -1, test_hour = -1;
+static gboolean serving;       /* a local server of yours is running */
+static gint64 cape_until;
+
+static GArray *lyrics;         /* of this song */
+static int lyric_at = -1;
+static char *lyric_track;
+static guint lyric_id;
+
+static guint sleep_id;         /* music sleep timer, then the fade */
+static gint64 sleep_end;
+static int fade_from, fade_step;
+
+static int found[MAX_ROWS], found_n, found_sel = -1; /* copies that match what you type */
+static GPtrArray *queue;       /* to paste one after another */
+static guint queue_at, queue_id;
+static gint64 queue_owned;
 static gint64 stepped_at;
 static struct { double x, y, vx, vy, life; int hue; } bits[CONFETTI];
 static struct { int x, y; Time t; } trail[8]; /* recent drag points, to tell a throw */
@@ -264,10 +299,11 @@ static GStrv deed_paths, deed_pdfs;
 static char *deed_text, *deed_title;
 static guint8 qr[QR_SIZE][QR_SIZE];
 static guint qr_id;
+static gboolean receiving;     /* the code is for sending files here */
 static gboolean working;       /* a helper program is running */
 
 /* What pressing Enter in the note box would do. */
-static enum { B_NOTE, B_BIRTHDAY, B_CALC, B_TIMER, B_BLOCK, B_UNBLOCK, B_APP } box;
+static enum { B_NOTE, B_BIRTHDAY, B_CALC, B_TIMER, B_BLOCK, B_UNBLOCK, B_APP, B_SLEEP, B_PASTE } box;
 static char *box_label, *box_arg;
 static double box_value;
 typedef struct { char *name, *low, *path; } Program;
@@ -289,7 +325,7 @@ enum { HIT_NONE, HIT_CARD, HIT_PREV, HIT_PLAY, HIT_NEXT, HIT_PAUSE, HIT_CLEAR,
        HIT_TAB, HIT_APP, HIT_SLIDER, HIT_PORT, HIT_STOP, HIT_SHELF, HIT_UNSHELF,
        HIT_SCAN, HIT_OFF, HIT_FACE, HIT_GEAR,
        HIT_DONE, HIT_SET, HIT_TIMER, HIT_REVEAL, HIT_MORE, HIT_DEED,
-       HIT_SOURCE, HIT_SECS };
+       HIT_SOURCE, HIT_SECS, HIT_FRIEND, HIT_RECEIVE };
 typedef struct { int kind, row; } Hit;
 
 static void retarget(void);
@@ -315,6 +351,12 @@ static const KeySym shortcuts[] = {NoSymbol, XK_b, XK_j, XK_n, XK_space}; /* as 
 static void check_fullscreen(void);
 static int index_of(GPtrArray *a, const char *s);
 static void wobble(double push);
+static void lyric_sync(void);
+static void perch_fall(void);
+static gboolean perch_follow(gpointer u);
+static void bob_start(void);
+static void queue_end(void);
+static int volume_put(int v);
 static void pointer_check(void);
 static gboolean do_collapse(gpointer u);
 
@@ -404,8 +446,11 @@ static void tab_fix(void) { /* never sit on a tab that has been switched off */
 
 static int px(double v) { return lround(v * scale); }
 
-static int rows(void) { return pins->len + hist->len; }
+static int all_rows(void) { return pins->len + MIN(hist->len, MAX_HIST); }
+static int rows(void) { return found_n ? found_n : all_rows(); }
+static int row_at(int i) { return found_n ? found[i] : i; } /* pins first, then copies */
 static const char *row_text(int i) {
+    i = row_at(i);
     return i < (int)pins->len ? pins->pdata[i] : hist->pdata[i - pins->len];
 }
 static int alert_h(void) { return alert->btn[0] ? 92 : 60; }
@@ -416,7 +461,8 @@ static int list_rows(void) {
 }
 static int panel_h(void) {
     if (tab == TAB_QR) return LIST_Y + (QR_SIZE + 8) * QR_PX + 30;
-    return LIST_Y + MAX(list_rows(), 1) * ROW_H + PAD - 4;
+    /* searching leaves the size alone: no animation with every key */
+    return LIST_Y + MAX(tab == TAB_CLIP ? all_rows() : list_rows(), 1) * ROW_H + PAD - 4;
 }
 
 /* ---------- text ---------- */
@@ -483,10 +529,16 @@ static char *short_title(const char *title) {
     return out;
 }
 
+static gboolean singing(void) { return lyrics && opt[S_LYRICS] && cur && cur->playing && !guessing; }
+
 static const char *pill_text(void) {
     if (drop_over) return "Drop to keep it here";
     if (toast) return toast;
     if (guessing) return GUESS_LABEL;
+    if (singing() && lyric_at >= 0) {
+        const char *line = g_array_index(lyrics, Line, lyric_at).text;
+        if (*line) return line;
+    }
     return cur && cur->title ? cur->brief : NULL;
 }
 
@@ -531,11 +583,30 @@ static void visible_rect(double *x, double *y, double *w, double *h) {
     *y = MARGIN + (anchor_bottom ? WIN_H - cur_h : 0);
 }
 
-static void update_input_shape(void) {
+/* Beside the pill, on whichever side has room. */
+static gboolean friend_spot(double *cx, double *cy) {
     double x, y, w, h;
+    if (!buddy || !fun || expanded || alert_on || drop_over || openness > 0.2 || alertness > 0.2) return FALSE;
     visible_rect(&x, &y, &w, &h);
-    XRectangle r = {floor(x * scale), floor(y * scale), ceil(w * scale), ceil(h * scale)};
-    XShapeCombineRectangles(dpy, win, ShapeInput, 0, 0, &r, 1, ShapeSet, Unsorted);
+    *cy = y + h - FRIEND_R;
+    *cx = x + w + 4 + FRIEND_R;
+    if (*cx + FRIEND_R > PANEL_W + 2 * MARGIN - 2) *cx = x - 4 - FRIEND_R;
+    return *cx - FRIEND_R > 2;
+}
+static gboolean over_friend(double x, double y) {
+    double cx, cy;
+    return friend_spot(&cx, &cy) && hypot(x - cx, y - cy) <= FRIEND_R + 1;
+}
+
+static void update_input_shape(void) {
+    double x, y, w, h, cx, cy;
+    visible_rect(&x, &y, &w, &h);
+    XRectangle r[2] = {{floor(x * scale), floor(y * scale), ceil(w * scale), ceil(h * scale)}};
+    int n = 1;
+    if (friend_spot(&cx, &cy))
+        r[n++] = (XRectangle){floor((cx - FRIEND_R) * scale), floor((cy - FRIEND_R) * scale),
+                              ceil(2 * FRIEND_R * scale), ceil(2 * FRIEND_R * scale)};
+    XShapeCombineRectangles(dpy, win, ShapeInput, 0, 0, r, n, ShapeSet, Unsorted);
 }
 
 static void default_position(void) {
@@ -556,6 +627,7 @@ static void load_position(void) {
     g_autofree char *path = config_path("position"), *s = NULL;
     if (!g_file_get_contents(path, &s, NULL, NULL) || sscanf(s, "%d %d", &pill_cx, &pill_y) != 2)
         default_position();
+    rest_x = pill_cx; rest_y = pill_y;
 }
 
 /* ---------- hit testing ---------- */
@@ -593,6 +665,7 @@ static Hit hit_test(int wx, int wy) {
     double x0, y0, w, h;
     visible_rect(&x0, &y0, &w, &h);
     double x = wx - x0, y = wy - y0;
+    if (over_friend(wx, wy)) return (Hit){HIT_FRIEND, 0};
     if (x < 0 || y < 0 || x >= w || y >= h) return (Hit){HIT_NONE, 0};
     if (alert_on) {
         if (alertness < 0.6) return (Hit){HIT_NONE, 0}; /* don't click what isn't there yet */
@@ -625,6 +698,7 @@ static Hit hit_test(int wx, int wy) {
         for (int i = 0; i < TABS; i++)
             if (opt[tabs[i].opt] && x >= tab_x(i) - 8 && x < tab_x(i) + tabs[i].width - 8)
                 return (Hit){HIT_TAB, i};
+        if (tab == TAB_SHELF && x >= PANEL_W - PAD - 72) return (Hit){HIT_RECEIVE, 0};
         if (tab == TAB_CLIP && x >= PANEL_W - PAD - 40) return (Hit){HIT_CLEAR, 0};
         if (tab == TAB_CLIP && x >= PANEL_W - PAD - 100) return (Hit){HIT_PAUSE, 0};
         return (Hit){HIT_NONE, 0};
@@ -803,7 +877,7 @@ static void draw_qr(cairo_t *cr) {
         for (int x = 0; x < QR_SIZE; x++)
             if (qr[y][x]) cairo_rectangle(cr, x0 + (x + 4) * QR_PX, LIST_Y + (y + 4) * QR_PX, QR_PX, QR_PX);
     cairo_fill(cr);
-    const char *how = "Scan with your phone, on the same Wi-Fi";
+    const char *how = receiving ? "Scan to send files here, on the same Wi-Fi" : "Scan with your phone, on the same Wi-Fi";
     text_at(cr, how, F_SMALL, (PANEL_W - text_width(how, F_SMALL)) / 2, LIST_Y + side + 15, 0, 0.7);
 }
 
@@ -856,7 +930,7 @@ static void draw_scan(cairo_t *cr, double cx, double cy, gboolean on) {
 static void draw_icons(cairo_t *cr, Hit hot) {
     double cx = PANEL_W - 18, cy = 14;
     g_autofree char *hint = NULL;
-    if (hot.kind == HIT_OFF) hint = g_strdup(off_sure ? "Empties the shelf. Sure?" : "Turn off");
+    if (hot.kind == HIT_OFF) hint = g_strdup("Turn off");
     if (hot.kind == HIT_GEAR) hint = g_strdup("Settings");
     if (hot.kind == HIT_TIMER && !phase) hint = g_strdup_printf("Focus %d min, scroll to change", opt[S_FOCUS]);
     if (hot.kind == HIT_TIMER && phase) {
@@ -981,7 +1055,11 @@ static void draw_panel(cairo_t *cr, Hit hot) {
 
     if (opt[S_NOTES]) draw_note(cr, hot);
     if (editing && !note_is_guess && box_label) {
-        g_autofree char *enter = g_strdup_printf("Enter: %s", box_label);
+        g_autofree char *enter = g_strdup_printf("Enter: %s", found_sel >= 0 ? "copy this" : box_label);
+        if (found_n && found_sel < 0) {
+            const char *how = "\u2193 picks a copy";
+            if (text_width(enter, F_SMALL) < 110) text_at(cr, how, F_SMALL, PAD + 120, HEAD_Y + 13, 0, 0.6);
+        }
         text_at(cr, enter, F_SMALL, PAD, HEAD_Y + 13, tab == TAB_CLIP ? 200 : 260, 1);
     } else if (toast) {
         text_at(cr, toast, F_SMALL, PAD, HEAD_Y + 13, tab == TAB_CLIP ? 200 : 260, 0.8);
@@ -1014,7 +1092,12 @@ static void draw_panel(cairo_t *cr, Hit hot) {
     }
     if (tab == TAB_SOUND) { draw_apps(cr, hot); return; }
     if (tab == TAB_PORTS) { draw_ports(cr, hot); return; }
-    if (tab == TAB_SHELF) { draw_shelf(cr, hot); return; }
+    if (tab == TAB_SHELF) {
+        const char *get = "From phone";
+        text_at(cr, get, F_SMALL, PANEL_W - PAD - text_width(get, F_SMALL), HEAD_Y + 13, 0, hot.kind == HIT_RECEIVE ? 1 : 0.6);
+        draw_shelf(cr, hot);
+        return;
+    }
     text_at(cr, clip_paused ? "Resume" : "Pause", F_SMALL, PANEL_W - PAD - 88, HEAD_Y + 13, 0,
             hot.kind == HIT_PAUSE || clip_paused ? 1 : 0.6);
     text_at(cr, "Clear", F_SMALL, PANEL_W - PAD - 32, HEAD_Y + 13, 0, hot.kind == HIT_CLEAR ? 1 : 0.6);
@@ -1024,8 +1107,8 @@ static void draw_panel(cairo_t *cr, Hit hot) {
     for (int i = 0; i < rows(); i++) {
         double y = LIST_Y + i * ROW_H;
         gboolean on = (hot.kind == HIT_ROW || hot.kind == HIT_PIN) && hot.row == i;
-        gboolean pinned = i < (int)pins->len;
-        if (on) row_highlight(cr, i);
+        gboolean pinned = row_at(i) < (int)pins->len;
+        if (on || i == found_sel) row_highlight(cr, i);
         g_autofree char *p = preview(row_text(i));
         text_at(cr, p, F_PILL, PAD, y + ROW_H / 2, PANEL_W - PAD - 44, 0.95);
         if (pinned || on)
@@ -1107,11 +1190,19 @@ static void draw_face(cairo_t *cr, double cx, double cy, double s) {
     for (int side = -1; side <= 1; side += 2) {
         double ex = side * 5.5, ey = m == M_OPEN || m == M_CHOMP ? -6 : -2.5;
         cairo_set_source_rgb(cr, 1, 1, 1);
-        if (m == M_FAINT) {
+        if (m == M_STAR) {
+            for (int k = 0; k < 10; k++) {
+                double a = k * G_PI / 5 - G_PI_2, rad = k % 2 ? 2 : 4.8;
+                cairo_line_to(cr, ex + cos(a) * rad, ey + sin(a) * rad);
+            }
+            cairo_close_path(cr);
+            cairo_set_source_rgb(cr, 1, 0.85, 0.3);
+            cairo_fill(cr);
+        } else if (m == M_FAINT) {
             cairo_move_to(cr, ex - 2.5, ey - 2.5); cairo_line_to(cr, ex + 2.5, ey + 2.5);
             cairo_move_to(cr, ex + 2.5, ey - 2.5); cairo_line_to(cr, ex - 2.5, ey + 2.5);
             cairo_stroke(cr);
-        } else if (m == M_HAPPY || m == M_CHOMP || m == M_GIGGLE) {
+        } else if (m == M_HAPPY || m == M_CHOMP || m == M_GIGGLE || m == M_BURP) {
             cairo_arc(cr, ex, ey + 1.5, 3, G_PI + 0.3, -0.3);
             cairo_stroke(cr);
         } else if (m == M_SLEEP || blinking) {
@@ -1133,8 +1224,17 @@ static void draw_face(cairo_t *cr, double cx, double cy, double s) {
         }
     }
     cairo_set_source_rgb(cr, 1, 1, 1);
-    if (m == M_OPEN || m == M_CHOMP) {
-        double gape = m == M_OPEN ? 6.5 : 1 + 4.5 * bite;
+    if (m == M_PUFF) { /* full cheeks, mouth shut */
+        cairo_set_source_rgb(cr, 1, 0.62, 0.62);
+        cairo_arc(cr, -8, 4.5, 4.4, 0, 2 * G_PI);
+        cairo_fill(cr);
+        cairo_arc(cr, 8, 4.5, 4.4, 0, 2 * G_PI);
+        cairo_fill(cr);
+        cairo_set_source_rgb(cr, 1, 1, 1);
+        cairo_move_to(cr, -2, 5); cairo_line_to(cr, 2, 5);
+        cairo_stroke(cr);
+    } else if (m == M_OPEN || m == M_CHOMP || m == M_BURP) {
+        double gape = m == M_OPEN ? 6.5 : m == M_BURP ? 5 : 1 + 4.5 * bite;
         cairo_save(cr);
         cairo_translate(cr, 0, 5.5);
         cairo_scale(cr, 7, gape);
@@ -1164,7 +1264,7 @@ static void draw_face(cairo_t *cr, double cx, double cy, double s) {
         cairo_arc(cr, 0, 8.5, 3.2, G_PI + 0.4, -0.4);
         cairo_stroke(cr);
     } else {
-        cairo_arc(cr, 0, 3, m == M_HAPPY ? 4 : 2.8, 0.35, G_PI - 0.35);
+        cairo_arc(cr, 0, 3, m == M_HAPPY || m == M_STAR ? 4 : 2.8, 0.35, G_PI - 0.35);
         cairo_stroke(cr);
     }
     if (m == M_SWEAT) {
@@ -1176,18 +1276,126 @@ static void draw_face(cairo_t *cr, double cx, double cy, double s) {
     cairo_restore(cr);
 }
 
-/* Hats stick out above the pill, so this is drawn on top of everything, unclipped. */
+/* Where a hat goes: the middle of the brim is at 0, -8. */
+static void draw_hat(cairo_t *cr, int hat) {
+    switch (hat) {
+    case 0: /* wizard */
+        cairo_move_to(cr, -7, -8);
+        cairo_curve_to(cr, -4, -14, -2, -20, 5, -23);
+        cairo_curve_to(cr, 3, -18, 5, -13, 7, -8);
+        cairo_close_path(cr);
+        cairo_set_source_rgb(cr, 0.36, 0.28, 0.8);
+        cairo_fill_preserve(cr);
+        cairo_new_path(cr);
+        rrect(cr, -12, -10, 24, 3.4, 1.7);
+        cairo_fill(cr);
+        cairo_set_source_rgb(cr, 1, 0.85, 0.3);
+        cairo_arc(cr, -1, -13, 1.2, 0, 2 * G_PI); cairo_fill(cr);
+        cairo_arc(cr, 3, -16.5, 1, 0, 2 * G_PI); cairo_fill(cr);
+        break;
+    case 1: /* pirate */
+        cairo_move_to(cr, -13, -8);
+        cairo_curve_to(cr, -11, -13, -6, -12, 0, -19);
+        cairo_curve_to(cr, 6, -12, 11, -13, 13, -8);
+        cairo_curve_to(cr, 6, -10.5, -6, -10.5, -13, -8);
+        cairo_close_path(cr);
+        cairo_set_source_rgb(cr, 0.12, 0.12, 0.16);
+        cairo_fill_preserve(cr);
+        cairo_set_source_rgb(cr, 1, 0.82, 0.35);
+        cairo_set_line_width(cr, 1);
+        cairo_stroke(cr);
+        cairo_set_source_rgb(cr, 1, 1, 1);
+        cairo_arc(cr, 0, -13.5, 2, 0, 2 * G_PI); cairo_fill(cr);
+        cairo_rectangle(cr, -1.2, -12.5, 2.4, 2); cairo_fill(cr);
+        break;
+    case 2: /* crown */
+        cairo_move_to(cr, -8, -8); cairo_line_to(cr, -9, -17); cairo_line_to(cr, -4.5, -13);
+        cairo_line_to(cr, 0, -19); cairo_line_to(cr, 4.5, -13); cairo_line_to(cr, 9, -17);
+        cairo_line_to(cr, 8, -8);
+        cairo_close_path(cr);
+        cairo_set_source_rgb(cr, 1, 0.8, 0.25);
+        cairo_fill(cr);
+        cairo_set_source_rgb(cr, 0.9, 0.25, 0.4);
+        cairo_arc(cr, 0, -11, 1.5, 0, 2 * G_PI); cairo_fill(cr);
+        cairo_set_source_rgb(cr, 0.3, 0.6, 1);
+        cairo_arc(cr, -5, -10.6, 1.1, 0, 2 * G_PI); cairo_fill(cr);
+        cairo_arc(cr, 5, -10.6, 1.1, 0, 2 * G_PI); cairo_fill(cr);
+        break;
+    case 3: /* chef */
+        cairo_set_source_rgb(cr, 1, 1, 1);
+        cairo_arc(cr, -5.5, -16, 4.5, 0, 2 * G_PI); cairo_fill(cr);
+        cairo_arc(cr, 5.5, -16, 4.5, 0, 2 * G_PI); cairo_fill(cr);
+        cairo_arc(cr, 0, -18, 5.2, 0, 2 * G_PI); cairo_fill(cr);
+        cairo_rectangle(cr, -7, -15, 14, 7); cairo_fill(cr);
+        cairo_set_source_rgb(cr, 0.78, 0.8, 0.86);
+        cairo_rectangle(cr, -7, -10.5, 14, 1); cairo_fill(cr);
+        break;
+    case 4: /* cowboy */
+        cairo_set_source_rgb(cr, 0.62, 0.4, 0.2);
+        cairo_move_to(cr, -7, -9);
+        cairo_curve_to(cr, -7, -20, -3, -19, 0, -17);
+        cairo_curve_to(cr, 3, -19, 7, -20, 7, -9);
+        cairo_close_path(cr);
+        cairo_fill(cr);
+        cairo_move_to(cr, -15, -12);
+        cairo_curve_to(cr, -8, -8, 8, -8, 15, -12);
+        cairo_curve_to(cr, 10, -5, -10, -5, -15, -12);
+        cairo_fill(cr);
+        cairo_set_source_rgb(cr, 0.3, 0.17, 0.08);
+        cairo_rectangle(cr, -7, -11.5, 14, 2); cairo_fill(cr);
+        break;
+    case 5: /* detective: a deerstalker */
+        cairo_set_source_rgb(cr, 0.6, 0.5, 0.36);
+        cairo_arc(cr, 0, -9, 8.5, G_PI, 2 * G_PI); cairo_fill(cr);
+        cairo_move_to(cr, -8, -10); cairo_line_to(cr, -14, -7); cairo_line_to(cr, -7, -7.5);
+        cairo_move_to(cr, 8, -10); cairo_line_to(cr, 14, -7); cairo_line_to(cr, 7, -7.5);
+        cairo_fill(cr);
+        cairo_set_source_rgb(cr, 0.36, 0.28, 0.18);
+        cairo_set_line_width(cr, 1);
+        cairo_move_to(cr, 0, -17.5); cairo_line_to(cr, 0, -9);
+        cairo_move_to(cr, -8, -12); cairo_line_to(cr, 8, -12);
+        cairo_stroke(cr);
+        cairo_arc(cr, 0, -18, 1.6, 0, 2 * G_PI); cairo_fill(cr);
+        break;
+    default: /* hard hat */
+        cairo_set_source_rgb(cr, 1, 0.76, 0.15);
+        cairo_arc(cr, 0, -9, 8.8, G_PI, 2 * G_PI); cairo_fill(cr);
+        rrect(cr, -11.5, -10, 23, 3, 1.5); cairo_fill(cr);
+        cairo_set_source_rgb(cr, 0.85, 0.58, 0.05);
+        rrect(cr, -1.6, -19, 3.2, 8.5, 1.5); cairo_fill(cr);
+    }
+}
+
+/* Hats stick out above the pill, so this is drawn on top of everything, unclipped. What's
+ * happening decides first, then the hat you chose, then the season or the music. */
 static void draw_outfit(cairo_t *cr, double cx, double cy, double s) {
     if (!fun || !opt[S_OUTFITS]) return;
     g_autoptr(GDateTime) now = g_date_time_new_now_local();
     int date = test_date ? test_date : g_date_time_get_month(now) * 100 + g_date_time_get_day_of_month(now);
-    gboolean party = date == opt[S_BIRTHDAY] || g_get_monotonic_time() < party_until;
+    gint64 mono = g_get_monotonic_time();
+    gboolean party = date == opt[S_BIRTHDAY] || mono < party_until;
     gboolean nap_time = mood_now() == M_SLEEP, music = cur && cur->playing;
+    gboolean late = hour_now >= 1 && hour_now < 5; /* pyjamas */
+    int hat = opt[S_OUTFITS] == 2 ? date % 100 % 6 : opt[S_OUTFITS] - 3;
+    if (serving) hat = 6;
     cairo_save(cr);
     cairo_translate(cr, cx, cy);
     cairo_scale(cr, s, s);
     cairo_new_path(cr);
     cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    if (mono < cape_until && mood_now() != M_OPEN) {
+        cairo_move_to(cr, -8, 9);
+        cairo_curve_to(cr, -4, 13, 4, 13, 8, 9);
+        cairo_curve_to(cr, 11, 15, 12, 20, 15, 26);
+        cairo_curve_to(cr, 9, 23, 5, 29, 0, 25);
+        cairo_curve_to(cr, -5, 29, -9, 23, -15, 26);
+        cairo_curve_to(cr, -12, 20, -11, 15, -8, 9);
+        cairo_set_source_rgb(cr, 0.88, 0.16, 0.22);
+        cairo_fill(cr);
+        cairo_set_source_rgb(cr, 1, 0.82, 0.3);
+        cairo_arc(cr, 0, 12.5, 1.8, 0, 2 * G_PI);
+        cairo_fill(cr);
+    }
     if (phase == F_WORK && mood_now() != M_ANNOYED) { /* reading glasses; off for a good glare */
         cairo_set_source_rgb(cr, 1, 0.78, 0.35);
         cairo_set_line_width(cr, 1.4);
@@ -1208,13 +1416,21 @@ static void draw_outfit(cairo_t *cr, double cx, double cy, double s) {
         cairo_stroke(cr);
         cairo_arc(cr, 0, -20, 2.1, 0, 2 * G_PI);
         cairo_fill(cr);
-    } else if (nap_time || (!music && date / 100 == 12)) { /* nightcap, or a Santa hat */
-        if (nap_time) cairo_scale(cr, -1, 1); /* the nightcap flops away from the z */
+    } else if (nap_time || late || (hat < 0 && !music && date / 100 == 12)) { /* nightcap, or a Santa hat */
+        gboolean bed = nap_time || late;
+        if (late) { /* a striped collar */
+            for (int i = -3; i <= 3; i++) {
+                cairo_set_source_rgb(cr, i % 2 ? 1 : 0.4, i % 2 ? 1 : 0.5, i % 2 ? 1 : 0.95);
+                cairo_rectangle(cr, i * 2.6 - 1.3, 10.5 - abs(i) * 0.6, 2.6, 4);
+                cairo_fill(cr);
+            }
+        }
+        if (bed) cairo_scale(cr, -1, 1); /* the nightcap flops away from the z */
         cairo_move_to(cr, -7, -8);
         cairo_curve_to(cr, -6, -17, 2, -20, 11, -12);
         cairo_curve_to(cr, 8, -13, 7, -12, 7, -8);
         cairo_close_path(cr);
-        if (nap_time) cairo_set_source_rgb(cr, 0.4, 0.5, 0.95);
+        if (bed) cairo_set_source_rgb(cr, 0.4, 0.5, 0.95);
         else cairo_set_source_rgb(cr, 0.88, 0.2, 0.22);
         cairo_fill(cr);
         cairo_set_source_rgb(cr, 1, 1, 1);
@@ -1222,16 +1438,34 @@ static void draw_outfit(cairo_t *cr, double cx, double cy, double s) {
         cairo_fill(cr);
         cairo_arc(cr, 11, -11.5, 2.4, 0, 2 * G_PI);
         cairo_fill(cr);
-    } else if (music) { /* headphones */
-        cairo_set_source_rgb(cr, accent[0], accent[1], accent[2]);
-        cairo_set_line_width(cr, 2);
-        cairo_arc(cr, 0, -1, 11.5, G_PI, 2 * G_PI);
-        cairo_stroke(cr);
-        rrect(cr, -14, -3, 4.5, 8, 2);
-        rrect(cr, 9.5, -3, 4.5, 8, 2);
-        cairo_fill(cr);
+    } else {
+        if (hat >= 0) draw_hat(cr, hat);
+        if (music) { /* headphones; under a hat, only the ears show */
+            cairo_set_source_rgb(cr, accent[0], accent[1], accent[2]);
+            cairo_set_line_width(cr, 2);
+            cairo_new_path(cr);
+            if (hat < 0) cairo_arc(cr, 0, -1, 11.5, G_PI, 2 * G_PI);
+            cairo_stroke(cr);
+            rrect(cr, -14, -3, 4.5, 8, 2);
+            rrect(cr, 9.5, -3, 4.5, 8, 2);
+            cairo_fill(cr);
+        }
     }
     cairo_restore(cr);
+}
+
+static void draw_friend(cairo_t *cr) {
+    double cx, cy;
+    if (!friend_spot(&cx, &cy)) return;
+    cy -= fabs(wob) * 7;       /* hops along while the pill wobbles */
+    cairo_new_path(cr);
+    cairo_arc(cr, cx, cy, FRIEND_R, 0, 2 * G_PI);
+    cairo_set_source_rgb(cr, accent[1] * 0.5, accent[2] * 0.4, accent[0] * 0.6); /* a cousin of the pill's colour */
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgba(cr, 1, 1, 1, inside && over_friend(mouse_x, mouse_y) ? 0.8 : 0.2);
+    cairo_set_line_width(cr, 1.2);
+    cairo_stroke(cr);
+    draw_face(cr, cx, cy + 0.5, 0.68);
 }
 
 static void draw_pill(cairo_t *cr, double w, double h) {
@@ -1249,7 +1483,9 @@ static void draw_pill(cairo_t *cr, double w, double h) {
         return;
     }
     draw_art(cr, 5, h / 2 - 11, 22, 11);
-    text_at(cr, t, F_PILL, 35, h / 2, MAX(1, (int)w - 35 - 12 - (fun ? FACE_W : 0)),
+    int room = MAX(1, (int)w - 35 - 12 - (fun ? FACE_W : 0));
+    gboolean small = singing() && !toast && text_width(t, F_PILL) > room; /* long lines */
+    text_at(cr, t, small ? F_SMALL : F_PILL, 35, h / 2, room,
             cur && !cur->playing && !toast ? 0.6 : 0.95);
     if (fun) draw_face(cr, w - 22, h / 2, 1 + CLAMP((h - PILL_H) / 60, 0, 0.3));
 }
@@ -1357,6 +1593,14 @@ static void draw(void) {
         draw_outfit(cr, pill_text() ? x + w - 22 : x + w / 2, y + h / 2, 1 + CLAMP((h - PILL_H) / 60, 0, 0.3));
     else if (openness > 0.9 && hot.kind != HIT_OFF && hot.kind != HIT_GEAR && hot.kind != HIT_TIMER)
         draw_outfit(cr, x + w - 88, y + 13, 0.85);
+    draw_friend(cr);
+    if (perch_win && big < 0.2 && !flying && !homing && !dragging) { /* feet, over the window's edge */
+        cairo_set_source_rgb(cr, accent[0] * 0.7, accent[1] * 0.7, accent[2] * 0.7);
+        for (int side = -1; side <= 1; side += 2) {
+            rrect(cr, x + w / 2 + side * 9 - 5, y + h - 2, 10, 7, 3.5);
+            cairo_fill(cr);
+        }
+    }
     draw_confetti(cr);
     cairo_pop_group_to_source(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
@@ -1384,11 +1628,13 @@ static void targets(double *w, double *h) {
     *h = drop_over && fun ? 46 : PILL_H; /* open wide */
     *w = t ? (fun ? FACE_W : 0) + 35 + MIN(text_width(t, F_PILL) + 2, toast ? PILL_TOAST_MAX : PILL_TEXT_MAX) + 12
            : PILL_EMPTY_W;
+    if (singing() && !toast && !drop_over) *w = PILL_LYRIC_W;
     *w = MIN(*w, PANEL_W); /* the window is no wider than this */
 }
 
 static double target_w, target_h;
 static void save_position(void) {
+    rest_x = pill_cx; rest_y = pill_y;
     g_autofree char *s = g_strdup_printf("%d %d\n", pill_cx, pill_y);
     save_file("position", s);
 }
@@ -1402,7 +1648,7 @@ static gboolean go_home(gpointer u) {
 }
 
 static void landed(void) {
-    flying = homing = FALSE;
+    flying = homing = falling = FALSE;
     place(TRUE);
     update_input_shape();
     if (huff) { /* it comes back once it has calmed down */
@@ -1411,7 +1657,8 @@ static void landed(void) {
         return;
     }
     if (bounces >= 3) mood_set(M_FAINT, 2000);
-    save_position();
+    if (perch_win) perch_follow(NULL);
+    else save_position();
     inside = FALSE; /* so the panel opens if it came to rest under the mouse */
     pointer_check();
     alert_next();
@@ -1447,7 +1694,7 @@ static gboolean fx_step(void) {
         fly_x += fly_vx * dt;
         fly_y += fly_vy * dt;
         fly_vx *= slow;
-        fly_vy *= slow;
+        fly_vy = falling ? fly_vy + 2400 * dt : fly_vy * slow;
         if (fly_x < l || fly_x > rt) {
             fly_x = CLAMP(fly_x, l, rt);
             wob_v -= MIN(fabs(fly_vx) / 60, 22);
@@ -1457,19 +1704,20 @@ static gboolean fx_step(void) {
         if (fly_y < t || fly_y > b) {
             fly_y = CLAMP(fly_y, t, b);
             wob_v += MIN(fabs(fly_vy) / 60, 22);
-            fly_vy *= -0.75;
+            fly_vy *= falling ? -0.4 : -0.75;
             bounces++;
         }
         pill_cx = round(fly_x);
         pill_y = round(fly_y);
-        if (hypot(fly_vx, fly_vy) < 40) landed();
+        if (falling ? fly_y >= b && fabs(fly_vy) < 90 : hypot(fly_vx, fly_vy) < 40) landed();
         else place(FALSE);
         busy = TRUE;
     } else if (homing) {
-        int d = home_cx - pill_cx;
-        if (abs(d) > 1) pill_cx += abs(d) < 8 ? (d > 0 ? 1 : -1) : d / 8;
-        else { pill_cx = home_cx; landed(); }
-        place(FALSE);
+        int d = home_cx - pill_cx, v = home_cy - pill_y;
+        pill_cx += abs(d) < 8 ? (d > 0) - (d < 0) : d / 8;
+        pill_y += abs(v) < 8 ? (v > 0) - (v < 0) : v / 8;
+        if (!d && !v) landed();
+        else place(FALSE);
         busy = TRUE;
     }
     return busy;
@@ -1477,11 +1725,11 @@ static gboolean fx_step(void) {
 
 /* Drops every effect at once: going fullscreen, or fun switched off. */
 static void fx_stop(void) {
-    cancel(&home_id);
     cancel(&bob_id);
-    if (huff || homing) pill_cx = home_cx;
-    if (flying || homing) save_position();
-    flying = homing = huff = FALSE;
+    if (huff || homing || home_id) { pill_cx = home_cx; pill_y = home_cy; }
+    if ((flying || homing) && !perch_win) save_position();
+    flying = homing = huff = falling = FALSE;
+    cancel(&home_id);
     wob = wob_v = 0;
     memset(bits, 0, sizeof bits);
     place(TRUE);
@@ -1549,6 +1797,11 @@ static gboolean mood_over(gpointer u) {
     (void)u;
     mood_id = 0;
     mood = M_AWAKE;
+    if (mood_next) {
+        Mood m = mood_next;
+        mood_set(m, 2400);
+        if (m == M_BURP) { wobble(18); show_toast(g_strdup("Buuurp"), 1800); }
+    }
     redraw();
     return G_SOURCE_REMOVE;
 }
@@ -1556,6 +1809,7 @@ static void mood_set(Mood m, int ms) {
     if (!fun) return;
     stir();
     mood = m;
+    mood_next = M_AWAKE;
     mood_at = g_get_monotonic_time();
     cancel(&mood_id);
     mood_id = g_timeout_add(ms, mood_over, NULL);
@@ -1598,6 +1852,26 @@ static void confetti(void) {
     wake();
 }
 
+/* Is a server of yours running? Counts as on the Ports tab, but without looking up whose it is. */
+static void outfit_check(void) {
+    g_autoptr(GDateTime) t = g_date_time_new_now_local();
+    int hour = test_hour >= 0 ? test_hour : g_date_time_get_hour(t);
+    gboolean found_one = FALSE;
+    const char *tables[] = {"/proc/net/tcp", "/proc/net/tcp6"};
+    for (int i = 0; i < 2 && !found_one; i++) {
+        FILE *in = fopen(tables[i], "re");
+        char line[256];
+        unsigned port, state, uid;
+        while (in && !found_one && fgets(line, sizeof line, in))
+            found_one = sscanf(line, " %*d: %*[0-9A-Fa-f]:%x %*s %x %*s %*s %*s %u", &port, &state, &uid) == 3 &&
+                        state == 0x0A && uid == getuid() && port >= 1024 && port < 32768;
+        if (in) fclose(in);
+    }
+    if (found_one != serving || hour != hour_now) redraw();
+    serving = found_one;
+    hour_now = hour;
+}
+
 /* Where to look, when to blink, when to nap. Asks for the pointer rarely unless it's close by. */
 static gboolean gaze(gpointer u) {
     (void)u;
@@ -1624,6 +1898,11 @@ static gboolean gaze(gpointer u) {
     gboolean shut = !blinking && !doze && now > blink_at;
     if (gx != gaze_x || gy != gaze_y || doze != asleep || shut != blinking) redraw();
     gaze_x = gx; gaze_y = gy; asleep = doze; blinking = shut;
+    static gint64 checked;     /* what it wears follows these, so a slow look is enough */
+    if (opt[S_OUTFITS] && (!checked || now - checked > 30 * G_USEC_PER_SEC)) {
+        checked = now;
+        outfit_check();
+    }
     if (shut) blink_at = now + g_random_int_range(4, 10) * G_USEC_PER_SEC;
 
     gint64 still = now - moved_at;
@@ -1656,7 +1935,7 @@ static void poke(void) {
     huff_until = now + 3500000;
     int mx, my, mw, mh;
     monitor_at(pill_cx, pill_y, &mx, &my, &mw, &mh);
-    home_cx = pill_cx;
+    home_cx = pill_cx; home_cy = pill_y;
     huff = TRUE;
     fly(pill_cx < mx + mw / 2 ? 900 : -900, 0);
     inside = FALSE;
@@ -1666,7 +1945,12 @@ static void poke(void) {
 
 static void fun_set(gboolean on) {
     fun = opt[S_FUN] = on;
-    if (!on) { cancel(&mood_id); mood = M_AWAKE; fx_stop(); }
+    if (!on) {
+        cancel(&mood_id);
+        mood = M_AWAKE;
+        fx_stop();
+        if (perch_win) { perch_fall(); save_position(); }
+    }
     else stir();
     settings_save();
     gaze_start();
@@ -1754,6 +2038,7 @@ static gboolean is_off(void) {
 }
 
 static void turn_off(void) {
+    if (fade_step) volume_put(fade_from);
     g_autofree char *path = socket_path();
     mark_off(TRUE);
     unlink(path);
@@ -2412,6 +2697,7 @@ static gboolean focus_tick(gpointer u) {
         return G_SOURCE_REMOVE;
     }
     gboolean worked = phase == F_WORK;
+    if (worked && focus_mins >= CAPE_MINS) cape_until = g_get_monotonic_time() + CAPE_TIME * G_USEC_PER_SEC;
     phase = F_OFF;
     guard_check();
     Alert *a = g_new0(Alert, 1);
@@ -2504,7 +2790,7 @@ static void stomp(void) {
     if (!fun || hidden || expanded || alert_on || dragging || flying || homing || home_id) return;
     int mx, my, mw, mh;
     monitor_at(pill_cx, pill_y, &mx, &my, &mw, &mh);
-    home_cx = pill_cx;
+    home_cx = pill_cx; home_cy = pill_y;
     huff = TRUE;
     fly(pill_cx < mx + mw / 2 ? 1300 : -1300, 0);
 }
@@ -2572,6 +2858,7 @@ static void guess_start(void) {
 static void guess_stop(void) {
     cancel(&guess_id);
     guessing = FALSE;
+    lyric_sync();              /* they had to keep quiet */
 }
 
 static void guess_secs(int secs) {
@@ -2719,6 +3006,97 @@ static gboolean tick(gpointer u) {
     return G_SOURCE_CONTINUE;
 }
 
+/* ---------- lyrics ---------- */
+static void lyric_show(int at) {
+    if (at == lyric_at) return;
+    lyric_at = at;
+    if (!expanded && !toast) redraw();
+}
+
+static gboolean lyric_due(gpointer u) {
+    (void)u;
+    lyric_id = 0;
+    lyric_sync();
+    return G_SOURCE_REMOVE;
+}
+
+/* Asking where the song is for each line costs next to nothing, and survives any skipping about. */
+static void lyric_pos(GObject *src, GAsyncResult *res, gpointer from) {
+    g_autoptr(GVariant) r = g_dbus_connection_call_finish(G_DBUS_CONNECTION(src), res, NULL), v = NULL;
+    if (!r || from != cur || !singing() || hidden) return;
+    g_variant_get(r, "(v)", &v);
+    if (!g_variant_is_of_type(v, G_VARIANT_TYPE_INT64)) return;
+    int now = g_variant_get_int64(v) / 1000 + 200, at = -1; /* a moment early reads better */
+    while (at + 1 < (int)lyrics->len && g_array_index(lyrics, Line, at + 1).ms <= now) at++;
+    lyric_show(at);
+    cancel(&lyric_id);
+    if (at + 1 < (int)lyrics->len)
+        lyric_id = g_timeout_add(CLAMP(g_array_index(lyrics, Line, at + 1).ms - now + 20, 150, 30000), lyric_due, NULL);
+}
+
+static void lyric_sync(void) {
+    if (!lyrics) return;       /* lyric_id may be about to fetch them */
+    cancel(&lyric_id);
+    if (!singing() || hidden) return;
+    g_dbus_connection_call(bus, cur->name, MPRIS_PATH, PROPS, "Get",
+                           g_variant_new("(ss)", MPRIS_PLAYER, "Position"), G_VARIANT_TYPE("(v)"),
+                           G_DBUS_CALL_FLAGS_NO_AUTO_START, 1000, NULL, lyric_pos, cur);
+}
+
+static void lyrics_drop(void) {
+    cancel(&lyric_id);
+    g_clear_pointer(&lyrics, g_array_unref);
+    g_clear_pointer(&lyric_track, g_free);
+    lyric_at = -1;
+}
+
+static void lyrics_got(const char *json, const char *track) {
+    if (g_strcmp0(track, lyric_track) || lyrics || !cur) return; /* on to another song */
+    lyrics = lyrics_pick(json, cur->length / 1e6);
+    lyric_sync();
+    retarget();
+}
+
+static void lyrics_done(GObject *src, GAsyncResult *res, gpointer u) {
+    g_autofree char *track = u, *json = NULL;
+    GSubprocess *sp = G_SUBPROCESS(src);
+    if (g_subprocess_communicate_utf8_finish(sp, res, &json, NULL, NULL) && json && g_subprocess_get_successful(sp))
+        lyrics_got(json, track);
+    g_clear_pointer(&json, g_free);
+    malloc_trim(0);
+}
+
+static gboolean lyrics_fetch(gpointer u) {
+    (void)u;
+    lyric_id = 0;
+    if (!cur) return G_SOURCE_REMOVE;
+    const char *test = g_getenv("HOVERPILL_TEST_LYRICS");
+    g_autofree char *json = NULL, *url = lyrics_url(cur->brief, cur->artist);
+    if (test) {
+        if (g_file_get_contents(test, &json, NULL, NULL)) lyrics_got(json, lyric_track);
+        return G_SOURCE_REMOVE;
+    }
+    g_autoptr(GSubprocess) sp = g_subprocess_new(
+        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL, "curl", "-qsfg",
+        "-A", "hoverpill", "--proto", "=https", "--max-time", "15", "--max-filesize", "4000000", "--url", url, NULL);
+    if (sp) g_subprocess_communicate_utf8_async(sp, NULL, NULL, lyrics_done, g_strdup(lyric_track));
+    return G_SOURCE_REMOVE;
+}
+
+static void lyrics_want(const char *track) {
+    if (!opt[S_LYRICS] || !cur || (lyric_track && g_strcmp0(track, lyric_track))) lyrics_drop();
+    if (!opt[S_LYRICS] || !cur || !cur->playing) { if (lyrics) lyric_sync(); return; }
+    if (lyric_track) { lyric_sync(); return; }
+    lyric_track = g_strdup(track);
+    if (cur->length > 12 * 60 * (gint64)G_USEC_PER_SEC) return; /* not a song */
+    lyric_id = g_timeout_add(1200, lyrics_fetch, NULL); /* not for songs you skip past */
+}
+
+static void lyrics_toggle(void) {
+    g_autofree char *track = cur ? g_strconcat(cur->title, "\n", cur->artist, NULL) : NULL;
+    lyrics_want(track);
+}
+
 static void choose_player(void) {
     Player *best = NULL;
     for (guint i = 0; i < players->len; i++) {
@@ -2758,6 +3136,14 @@ static void choose_player(void) {
                            ? g_strdup_printf("%s  ·  %s", cur->brief, cur->artist)
                            : g_strdup(cur->brief), 3500);
     }
+    Player *had = buddy;
+    buddy = NULL;
+    for (guint i = 0; cur && cur->playing && i < players->len && !buddy; i++) {
+        Player *p = players->pdata[i];
+        if (p != cur && p->playing && listed(p)) buddy = p;
+    }
+    if (buddy && !had) bob_start();
+    lyrics_want(track);
     if (expanded) tick(NULL);
     retarget();
     redraw();
@@ -2845,6 +3231,7 @@ static void set_player_owner(const char *name, const char *owner) {
         if (!p) return;
         if (p == cur) cur = NULL;
         if (p == picked) picked = NULL;
+        if (p == buddy) buddy = NULL;
         g_ptr_array_remove(players, p);
         choose_player();
         return;
@@ -2883,11 +3270,19 @@ static void on_props(GDBusConnection *c, const char *sender, const char *o, cons
     choose_player();
 }
 
-static void player_call(const char *method) {
-    if (cur)
-        g_dbus_connection_call(bus, cur->name, MPRIS_PATH, MPRIS_PLAYER, method, NULL, NULL,
+static void on_seeked(GDBusConnection *c, const char *sender, const char *o, const char *i,
+                      const char *sig, GVariant *args, gpointer u) {
+    (void)c; (void)o; (void)i; (void)sig; (void)args; (void)u;
+    if (cur && !g_strcmp0(cur->owner, sender)) lyric_sync();
+}
+
+static void call_player(const Player *p, const char *method) {
+    if (p)
+        g_dbus_connection_call(bus, p->name, MPRIS_PATH, MPRIS_PLAYER, method, NULL, NULL,
                                G_DBUS_CALL_FLAGS_NO_AUTO_START, 3000, NULL, NULL, NULL);
 }
+
+static void player_call(const char *method) { call_player(cur, method); }
 
 static void players_init(void) {
     g_autoptr(GError) err = NULL;
@@ -2899,6 +3294,8 @@ static void players_init(void) {
         G_DBUS_SIGNAL_FLAGS_MATCH_ARG0_NAMESPACE, on_name, NULL, NULL);
     g_dbus_connection_signal_subscribe(bus, NULL, PROPS, "PropertiesChanged", MPRIS_PATH,
         MPRIS_PLAYER, G_DBUS_SIGNAL_FLAGS_NONE, on_props, NULL, NULL);
+    g_dbus_connection_signal_subscribe(bus, NULL, MPRIS_PLAYER, "Seeked", MPRIS_PATH, NULL,
+        G_DBUS_SIGNAL_FLAGS_NONE, on_seeked, NULL, NULL);
     g_autoptr(GVariant) r = g_dbus_connection_call_sync(bus, "org.freedesktop.DBus",
         "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListNames", NULL,
         G_VARIANT_TYPE("(as)"), G_DBUS_CALL_FLAGS_NONE, 3000, NULL, NULL);
@@ -2917,25 +3314,78 @@ static void players_init(void) {
 }
 
 /* ---------- system volume ---------- */
+static int volume_get(void) { /* percent, or -1 */
+    g_autofree char *out = NULL;
+    char *get[] = {"pactl", "get-sink-volume", "@DEFAULT_SINK@", NULL};
+    if (!g_spawn_sync(NULL, get, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL, NULL,
+                      NULL, &out, NULL, NULL, NULL) || !out) return -1;
+    char *pct = strchr(out, '%');
+    if (!pct) return -1;
+    while (pct > out && g_ascii_isdigit(pct[-1])) pct--;
+    return atoi(pct);
+}
+
+static int volume_put(int v) {
+    g_autofree char *arg = g_strdup_printf("%d%%", v);
+    char *set[] = {"pactl", "set-sink-volume", "@DEFAULT_SINK@", arg, NULL};
+    g_spawn_async(NULL, set, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL);
+    return v;
+}
+
+static void sleep_cancel(void) {
+    cancel(&sleep_id);
+    sleep_end = 0;
+    if (fade_step) volume_put(fade_from);
+    fade_step = 0;
+}
+
 static gboolean volume_flush(gpointer u) {
     (void)u;
     vol_id = 0;
     int steps = vol_steps;
     vol_steps = 0;
-    g_autofree char *out = NULL;
-    char *get[] = {"pactl", "get-sink-volume", "@DEFAULT_SINK@", NULL};
-    if (!g_spawn_sync(NULL, get, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL, NULL,
-                      NULL, &out, NULL, NULL, NULL) || !out) return G_SOURCE_REMOVE;
-    char *pct = strchr(out, '%');
-    if (!pct) return G_SOURCE_REMOVE;
-    while (pct > out && g_ascii_isdigit(pct[-1])) pct--;
-    int now = atoi(pct), v = now + steps * 5;
+    gboolean fading = fade_step;
+    if (fading) sleep_cancel(); /* you're awake after all */
+    int now = fading ? fade_from : volume_get(), v = now + steps * 5;
+    if (now < 0) return G_SOURCE_REMOVE;
     v = steps > 0 ? MIN(v, MAX(now, 100)) : MAX(v, 0); /* never boosts past 100% */
-    g_autofree char *arg = g_strdup_printf("%d%%", v);
-    char *set[] = {"pactl", "set-sink-volume", "@DEFAULT_SINK@", arg, NULL};
-    g_spawn_async(NULL, set, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL);
-    show_toast(g_strdup_printf("Volume %d%%", v), 1200);
+    show_toast(g_strdup_printf("Volume %d%%", volume_put(v)), 1200);
     return G_SOURCE_REMOVE;
+}
+
+/* ---------- music sleep timer ---------- */
+static gboolean fade(gpointer u) { /* quieter and quieter, pause, then the old volume for tomorrow */
+    (void)u;
+    fade_step++;
+    if (fade_step <= FADE_STEPS) volume_put(fade_from * (FADE_STEPS - fade_step) / FADE_STEPS);
+    if (fade_step == FADE_STEPS)
+        for (guint i = 0; i < players->len; i++)
+            if (((Player *)players->pdata[i])->playing) call_player(players->pdata[i], "Pause");
+    if (fade_step <= FADE_STEPS + 1) return G_SOURCE_CONTINUE;
+    sleep_id = 0;
+    sleep_cancel();
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean sleep_due(gpointer u) {
+    (void)u;
+    sleep_id = 0;
+    sleep_end = 0;
+    gboolean any = FALSE;
+    for (guint i = 0; i < players->len; i++) any |= ((Player *)players->pdata[i])->playing;
+    fade_from = any ? volume_get() : -1;
+    if (fade_from < 0) { if (any) player_call("Pause"); return G_SOURCE_REMOVE; }
+    show_toast(g_strdup("Good night"), 4000);
+    sleep_id = g_timeout_add(700, fade, NULL);
+    return G_SOURCE_REMOVE;
+}
+
+static void sleep_start(int mins) {
+    const char *test = g_getenv("HOVERPILL_TEST_SLEEP"); /* seconds */
+    int secs = test ? atoi(test) : mins * 60;
+    sleep_cancel();
+    sleep_end = g_get_monotonic_time() + secs * G_USEC_PER_SEC;
+    sleep_id = g_timeout_add_seconds(secs, sleep_due, NULL);
 }
 
 /* ---------- clipboard ---------- */
@@ -2950,7 +3400,9 @@ static void hist_add(const char *s) {
     int i = index_of(hist, s);
     if (i >= 0) g_ptr_array_remove_index(hist, i);
     g_ptr_array_insert(hist, 0, g_strdup(s));
-    if (hist->len > MAX_HIST) g_ptr_array_set_size(hist, MAX_HIST);
+    if (hist->len > KEEP_HIST) g_ptr_array_set_size(hist, KEEP_HIST);
+    found_n = 0;               /* the rows just moved */
+    found_sel = -1;
 }
 
 static void pins_load(void) {
@@ -2977,6 +3429,7 @@ static void pins_save(void) { /* one snippet per line, backslash-escaped */
 
 static void toggle_pin(int row) {
     g_autofree char *s = g_strdup(row_text(row));
+    row = row_at(row);
     if (row < (int)pins->len) {
         g_ptr_array_remove_index(pins, row);
         hist_add(s);
@@ -2991,7 +3444,40 @@ static void toggle_pin(int row) {
     retarget();
 }
 
+/* ---------- paste in order ---------- */
+static void queue_end(void) {
+    cancel(&queue_id);
+    g_clear_pointer(&queue, g_ptr_array_unref);
+}
+
+static void queue_load(void) {
+    const char *s = queue->pdata[queue_at];
+    g_autofree char *p = preview(s);
+    g_free(owned_text);
+    owned_text = g_strdup(s);
+    XSetSelectionOwner(dpy, A_CLIPBOARD, win, CurrentTime);
+    queue_owned = g_get_monotonic_time();
+    show_toast(g_strdup_printf("Paste %u of %u  ·  %s", queue_at + 1, queue->len, p), 4000);
+}
+
+static gboolean queue_next(gpointer u) { /* a moment after a paste, as apps may ask more than once */
+    (void)u;
+    queue_id = 0;
+    if (++queue_at < queue->len) { queue_load(); return G_SOURCE_REMOVE; }
+    queue_end();
+    show_toast(g_strdup("That was the last one"), 2000);
+    return G_SOURCE_REMOVE;
+}
+
+static void queue_start(int n) { /* the last n copies, in the order you copied them */
+    queue = g_ptr_array_new_with_free_func(g_free);
+    for (int i = MIN(n, (int)hist->len) - 1; i >= 0; i--) g_ptr_array_add(queue, g_strdup(hist->pdata[i]));
+    queue_at = 0;
+    queue_load();
+}
+
 static void copy_text(const char *s, Time t) {
+    queue_end();
     g_free(owned_text);
     owned_text = g_strdup(s);
     XSetSelectionOwner(dpy, A_CLIPBOARD, win, t);
@@ -3027,6 +3513,9 @@ static void serve_selection(XSelectionRequestEvent *r) {
         else XChangeProperty(dpy, r->requestor, prop, r->target, 8, PropModeReplace,
                              (unsigned char *)text, strlen(text));
         e.property = prop;
+        if (i && queue && !queue_id && r->selection == A_CLIPBOARD &&
+            g_get_monotonic_time() - queue_owned > PASTE_GRACE * 1000)
+            queue_id = g_timeout_add(250, queue_next, NULL);
     }
     XSendEvent(dpy, r->requestor, False, 0, (XEvent *)&e);
 }
@@ -3076,6 +3565,7 @@ static void receive_selection(XSelectionEvent *e) {
 static gboolean do_expand(gpointer u) {
     (void)u;
     hover_id = 0;
+    if (over_friend(mouse_x, mouse_y)) return G_SOURCE_REMOVE; /* it has a click of its own */
     if (alert_on || dragging || flying || homing || g_get_monotonic_time() < huff_until)
         return G_SOURCE_REMOVE;
     expanded = TRUE;
@@ -3123,6 +3613,8 @@ static void note_stop(void) { /* keeps the draft */
     note_is_guess = FALSE;
     g_clear_pointer(&programs, g_ptr_array_unref);
     box_set(B_NOTE, NULL, NULL);
+    found_n = 0;
+    found_sel = -1;
     malloc_trim(0);
     cancel(&note_id);
     XUngrabKeyboard(dpy, CurrentTime);
@@ -3208,10 +3700,45 @@ static void box_set(int kind, char *label, const char *arg) { /* takes label */
 
 static gboolean note_birthday(const char *s, gboolean save);
 
+/* Copies and pins that contain what you've typed. */
+static void found_update(void) {
+    found_n = 0;
+    found_sel = -1;
+    g_autofree char *t = g_strstrip(g_strdup(note->str)), *want = g_utf8_casefold(t, -1);
+    if (!editing || note_is_guess || tab != TAB_CLIP || g_utf8_strlen(want, -1) < 2) return;
+    int total = pins->len + hist->len, most = MIN(all_rows(), MAX_ROWS);
+    for (int i = 0; i < total && found_n < most; i++) {
+        const char *s = i < (int)pins->len ? pins->pdata[i] : hist->pdata[i - pins->len];
+        g_autofree char *low = g_utf8_casefold(s, -1);
+        if (strstr(low, want)) found[found_n++] = i;
+    }
+}
+
+static void found_copy(int row, Time t) {
+    g_autofree char *s = g_strdup(row_text(row));
+    g_string_truncate(note, 0);
+    note_stop();
+    copy_text(s, t);
+}
+
+/* "25m", "25 min", "1h"; plain numbers are minutes if bare is set. 0 if it's none of these. */
+static int minutes_in(const char *low, gboolean bare) {
+    char unit[8] = "", *end;
+    long n = strtol(low, &end, 10);
+    if (end == low || n <= 0 || n > 600) return 0;
+    while (*end == ' ') end++;
+    if (bare && !*end) return n;
+    if (sscanf(end, "%7[a-z]", unit) != 1 || end[strlen(unit)]) return 0;
+    gboolean hours = !strcmp(unit, "h") || !strcmp(unit, "hr") || !strcmp(unit, "hour") || !strcmp(unit, "hours");
+    gboolean mins = !strcmp(unit, "m") || !strcmp(unit, "min") || !strcmp(unit, "mins") || !strcmp(unit, "minutes");
+    n *= hours ? 60 : 1;
+    return (hours || mins) && n <= 600 ? n : 0;
+}
+
 static void box_update(void) {
+    found_update();
     g_autofree char *t = g_strstrip(g_strdup(note->str)), *low = g_utf8_strdown(t, -1);
     Program *p;
-    char unit[8] = "", *end;
     if (!*t) { box_set(B_NOTE, NULL, NULL); return; }
     if (g_str_has_prefix(low, "note ")) { box_set(B_NOTE, g_strdup("save note"), NULL); return; }
     if (note_birthday(t, FALSE)) { box_set(B_BIRTHDAY, g_strdup("remember your birthday"), NULL); return; }
@@ -3221,15 +3748,31 @@ static void box_update(void) {
         box_set(B_CALC, g_strdup_printf("copy %s", num), num);
         return;
     }
-    long n = strtol(low, &end, 10); /* 25m, 25 min, 1h */
-    if (end > low && n > 0 && sscanf(end, " %7[a-z]", unit) == 1 && !strchr(g_strchug(end), ' ')) {
-        gboolean hours = !strcmp(unit, "h") || !strcmp(unit, "hr") || !strcmp(unit, "hour") || !strcmp(unit, "hours");
-        gboolean mins = !strcmp(unit, "m") || !strcmp(unit, "min") || !strcmp(unit, "mins") || !strcmp(unit, "minutes");
-        if ((hours || mins) && n <= 600 && n * (hours ? 60 : 1) <= 600) {
-            box_value = n * (hours ? 60 : 1);
-            box_set(B_TIMER, g_strdup_printf("focus for %d minutes", (int)box_value), NULL);
-            return;
-        }
+    int mins = minutes_in(low, FALSE);
+    if (mins) {
+        box_value = mins;
+        box_set(B_TIMER, g_strdup_printf("focus for %d minutes", mins), NULL);
+        return;
+    }
+    if (!strcmp(low, "sleep off") || !strcmp(low, "paste off")) {
+        box_value = 0;
+        box_set(*low == 's' ? B_SLEEP : B_PASTE, g_strdup(*low == 's' ? "cancel the sleep timer" : "stop pasting in order"), NULL);
+        return;
+    }
+    if (!strcmp(low, "sleep") && sleep_end) {
+        box_value = -1;
+        box_set(B_SLEEP, g_strdup_printf("music stops in %d min", (int)((sleep_end - g_get_monotonic_time()) / 60000000) + 1), NULL);
+        return;
+    }
+    if (g_str_has_prefix(low, "sleep ") && (mins = minutes_in(low + 6, TRUE))) {
+        box_value = mins;
+        box_set(B_SLEEP, g_strdup_printf("stop the music in %d min", mins), NULL);
+        return;
+    }
+    if (g_str_has_prefix(low, "paste ") && strspn(low + 6, "0123456789") == strlen(low + 6) &&
+        (box_value = MIN(atoi(low + 6), (int)hist->len)) >= 2) {
+        box_set(B_PASTE, g_strdup_printf("paste the last %d in order", (int)box_value), NULL);
+        return;
     }
     gboolean un = g_str_has_prefix(low, "unblock ");
     if (un || g_str_has_prefix(low, "block ")) {
@@ -3254,6 +3797,16 @@ static void box_run(void) {
         focus_mins = box_value;
         focus_start(F_WORK);
         show_toast(g_strdup_printf("Focusing for %d minutes", focus_mins), 2500);
+    }
+    if (box == B_SLEEP && box_value >= 0) {
+        if (box_value) sleep_start(box_value);
+        else sleep_cancel();
+        show_toast(box_value ? g_strdup_printf("Music stops in %d min", (int)box_value) : g_strdup("The music plays on"), 2500);
+    }
+    if (box == B_PASTE) {
+        queue_end();
+        if (box_value) queue_start(box_value);
+        else show_toast(g_strdup("Back to normal pasting"), 2000);
     }
     if (box == B_BLOCK || box == B_UNBLOCK) {
         distraction_set(box_arg, box == B_BLOCK);
@@ -3338,6 +3891,7 @@ static gboolean note_birthday(const char *s, gboolean save) {
 }
 
 static void note_save(void) {
+    if (found_n && found_sel >= 0) { found_copy(found_sel, CurrentTime); return; }
     g_strstrip(note->str);
     note->len = strlen(note->str);
     if (note_is_guess) {
@@ -3389,6 +3943,10 @@ static void note_key(XKeyEvent *e) {
     else if (k == XK_Escape || (opt[S_KEY] && XLookupKeysym(e, 0) == shortcuts[opt[S_KEY]] && e->state & ControlMask && e->state & Mod1Mask)) note_stop();
     else if (k == XK_BackSpace) {
         if (note->len) g_string_truncate(note, g_utf8_prev_char(note->str + note->len) - note->str);
+    } else if ((k == XK_Down || k == XK_Up) && found_n) {
+        found_sel = CLAMP(found_sel + (k == XK_Down ? 1 : -1), -1, found_n - 1);
+        redraw();
+        return;                /* typing again starts over */
     } else if (e->state & ControlMask) {
         if (k == XK_v) XConvertSelection(dpy, A_CLIPBOARD, A_UTF8, A_NOTE, win, e->time);
         else if (k == XK_u) g_string_truncate(note, 0);
@@ -3412,6 +3970,16 @@ static void item_free(gpointer p) {
     g_free(it->data);
     g_free(it->label);
     g_free(it);
+}
+
+static void shelf_save(void) { /* oldest first; u for files and links, t for text */
+    g_autoptr(GString) out = g_string_new(NULL);
+    for (int i = shelf->len - 1; i >= 0; i--) {
+        Item *it = shelf->pdata[i];
+        g_autofree char *e = g_strescape(it->data, NULL);
+        g_string_append_printf(out, "%c%s\n", it->uris ? 'u' : 't', e);
+    }
+    save_file("shelf", out->str);
 }
 
 static gboolean shelf_add(const char *data, gboolean uris) {
@@ -3446,6 +4014,16 @@ static gboolean shelf_add(const char *data, gboolean uris) {
     if (!it->label || !*it->label) { item_free(it); return FALSE; }
     g_ptr_array_insert(shelf, 0, it);
     return TRUE;
+}
+
+static void shelf_load(void) {
+    g_autofree char *path = config_path("shelf"), *s = NULL;
+    if (!g_file_get_contents(path, &s, NULL, NULL)) return;
+    g_auto(GStrv) lines = g_strsplit(s, "\n", -1);
+    for (int i = 0; lines[i] && shelf->len < MAX_ROWS; i++) {
+        g_autofree char *t = g_strcompress(*lines[i] ? lines[i] + 1 : "");
+        if (*t && g_utf8_validate(t, -1, NULL)) shelf_add(t, *lines[i] == 'u');
+    }
 }
 
 static void shelf_open(int row, Time t) {
@@ -3547,10 +4125,45 @@ static gboolean qr_timeout(gpointer u) {
     return G_SOURCE_REMOVE;
 }
 
+static void qr_open(void) {
+    tab_open(TAB_QR);
+    cancel(&qr_id);
+    qr_id = g_timeout_add_seconds(QR_TIME, qr_timeout, NULL);
+}
+
+static gboolean phone_gave(gpointer p) {
+    g_autofree char *path = p, *uri = g_filename_to_uri(path, NULL, NULL);
+    if (!uri) return G_SOURCE_REMOVE;
+    if (shelf->len >= MAX_ROWS) g_ptr_array_set_size(shelf, MAX_ROWS - 1);
+    shelf_add(uri, TRUE);
+    shelf_save();
+    mood_set(M_CHOMP, 900);
+    show_toast(g_strdup_printf("From your phone  ·  %s", ((Item *)shelf->pdata[0])->label), 4000);
+    if (tab == TAB_QR && receiving) { cancel(&qr_id); qr_id = g_timeout_add_seconds(QR_TIME, qr_timeout, NULL); }
+    return G_SOURCE_REMOVE;
+}
+
+static void phone_receive(void) {
+    const char *dir = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD), *test = g_getenv("HOVERPILL_TEST_URL");
+    g_autofree char *into = g_build_filename(dir ? dir : g_get_home_dir(), "From phone", NULL);
+    g_autofree char *url = share_start(NULL, NULL, into, phone_gave);
+    if (!url || !qr_encode(url, qr)) {
+        share_stop();
+        show_toast(g_strdup("Connect to Wi-Fi first"), 3000);
+        return;
+    }
+    if (test) g_file_set_contents(test, url, -1, NULL);
+    receiving = TRUE;
+    g_free(deed_title);
+    deed_title = g_strdup("From phone");
+    qr_open();
+}
+
 static void phone_send(void) {
+    receiving = FALSE;
     gboolean link = deed_text && (g_str_has_prefix(deed_text, "http://") || g_str_has_prefix(deed_text, "https://"));
     if (!link || !qr_encode(deed_text, qr)) { /* a short link needs no server at all */
-        g_autofree char *url = share_start(deed_paths, deed_text, phone_got_it);
+        g_autofree char *url = share_start(deed_paths, deed_text, NULL, phone_got_it);
         if (!url || !qr_encode(url, qr)) {
             share_stop();
             show_toast(g_strdup("Connect to Wi-Fi first"), 3000);
@@ -3559,9 +4172,7 @@ static void phone_send(void) {
         const char *test = g_getenv("HOVERPILL_TEST_URL");
         if (test) g_file_set_contents(test, url, -1, NULL);
     }
-    tab_open(TAB_QR);
-    cancel(&qr_id);
-    qr_id = g_timeout_add_seconds(QR_TIME, qr_timeout, NULL);
+    qr_open();
 }
 
 /* One helper program at a time. It reads and writes open files, so odd names can't confuse it. */
@@ -3593,6 +4204,7 @@ static void job_end(Job *j, char *message) { /* takes both */
     if (j->made->len) {
         if (shelf->len >= MAX_ROWS) g_ptr_array_set_size(shelf, MAX_ROWS - 1);
         shelf_add(j->made->str, TRUE);
+        shelf_save();
         mood_set(M_HAPPY, 2500);
     } else {
         mood_set(M_FAINT, 2500);
@@ -3752,6 +4364,19 @@ static void drop_finish(gboolean ok) {
     drop_reset(NULL);
 }
 
+static Mood taste(const Item *it) {
+    g_auto(GStrv) p = item_paths(it);
+    gint64 size = 0;
+    int n = g_strv_length(p), images = 0, zips = 0;
+    for (int i = 0; i < n; i++) {
+        GStatBuf st;
+        if (!g_stat(p[i], &st) && S_ISREG(st.st_mode)) size += st.st_size;
+        images += has_ext(p[i], ".jpg.jpeg.png.webp.heic.gif.bmp.svg.");
+        zips += has_ext(p[i], ".zip.rar.7z.gz.xz.bz2.zst.tar.tgz.");
+    }
+    return size > 500 << 20 ? M_BURP : !n ? M_AWAKE : images == n ? M_STAR : zips ? M_PUFF : M_AWAKE;
+}
+
 static void drop_received(XSelectionEvent *e) {
     Atom type; int fmt; unsigned long n, left; unsigned char *d = NULL;
     gboolean ok = FALSE;
@@ -3764,7 +4389,13 @@ static void drop_received(XSelectionEvent *e) {
     }
     if (e->property) XDeleteProperty(dpy, win, A_DROPPED);
     drop_finish(ok);
-    if (ok) { tab = TAB_SHELF; mood_set(M_CHOMP, 1100); wobble(8); }
+    if (ok) {
+        tab = TAB_SHELF;
+        shelf_save();
+        mood_set(M_CHOMP, 1100);
+        wobble(8);
+        if (fun) mood_next = taste(shelf->pdata[0]);
+    }
     show_toast(ok ? g_strdup_printf("On the shelf  ·  %s", ((Item *)shelf->pdata[0])->label)
                   : g_strdup("Can't keep that"), 1800);
 }
@@ -3780,6 +4411,7 @@ static void out_end(gboolean taken) {
     cancel(&out_id);
     if (taken && out) {
         g_ptr_array_remove(shelf, out);
+        shelf_save();
         show_toast(g_strdup("Dropped"), 1200);
     }
     out = NULL;
@@ -4093,6 +4725,7 @@ static void setting_click(int i) {
     if (i == S_HOGS) hogs_watch(opt[i]);
     if (i == S_SIZE) size_apply();
     if (i == S_SKIN) colours_apply();
+    if (i == S_LYRICS) lyrics_toggle();
     if (i == S_KEY) key_grab();
     if (i == S_GUARD) guard_check();
     settings_save();
@@ -4109,6 +4742,7 @@ static void tab_open(int t) {
 }
 
 static void on_click(Hit h, Time t) {
+    if (editing && h.kind == HIT_ROW && found_n) { found_copy(h.row, t); redraw(); return; }
     if (editing && h.kind != HIT_NOTE) {
         if (h.kind == HIT_NOTES) note_save();
         else note_stop();
@@ -4156,19 +4790,24 @@ static void on_click(Hit h, Time t) {
         picked = players->pdata[h.row];
         choose_player();
         break;
+    case HIT_FRIEND:
+        picked = buddy;
+        choose_player();
+        wobble(10);
+        break;
+    case HIT_RECEIVE: phone_receive(); break;
     case HIT_REVEAL: guess_end(FALSE); break;
     case HIT_APP: app_mute(h.row); break;
     case HIT_SCAN: scan_start(t); break;
     case HIT_FACE: poke(); break;
     case HIT_OFF:
-        if (shelf->len && !off_sure) off_sure = TRUE;
-        else turn_off();
+        turn_off();
         break;
     case HIT_SHELF: shelf_open(h.row, t); break;
     case HIT_MORE: deeds_open(h.row); break;
     case HIT_DEED: deed_do(h.row); break;
     case HIT_UNSHELF:
-        if (shelf->pdata[h.row] != out) g_ptr_array_remove_index(shelf, h.row);
+        if (shelf->pdata[h.row] != out) { g_ptr_array_remove_index(shelf, h.row); shelf_save(); }
         retarget();
         break;
     case HIT_PORT: {
@@ -4206,6 +4845,7 @@ static void box_open(Time t) {
     if (alert_on) alert_dismiss();
     if (flying || homing || home_id) fx_stop();
     if (tab == TAB_QR) tab_open(TAB_SHELF);
+    if (tab < TABS && opt[S_CLIP]) tab = TAB_CLIP; /* so typing also searches what you've copied */
     huff_until = 0;
     cancel(&hover_id);
     if (!expanded) do_expand(NULL);
@@ -4214,6 +4854,121 @@ static void box_open(Time t) {
 }
 
 /* ---------- X plumbing ---------- */
+/* ---------- sitting on windows ---------- */
+static void watch(Window w) { /* one event mask per window, whatever we want it for */
+    if (!w || w == root || w == win) return;
+    XSelectInput(dpy, w, (w == active_win || w == perch_win ? PropertyChangeMask : 0) |
+                         (w == perch_win || w == perch_top ? StructureNotifyMask : 0));
+}
+
+static int numbers(Window w, Atom prop, long *out, int max) {
+    Atom type; int fmt; unsigned long n = 0, left; unsigned char *d = NULL;
+    if (XGetWindowProperty(dpy, w, prop, 0, max, False, AnyPropertyType, &type, &fmt, &n, &left, &d) != Success || !d) return 0;
+    n = fmt == 32 ? MIN(n, (unsigned long)max) : 0;
+    for (unsigned long i = 0; i < n; i++) out[i] = ((long *)d)[i];
+    XFree(d);
+    return n;
+}
+
+/* Where a window's visible frame is. FALSE if it can't be seen. */
+static gboolean window_frame(Window w, XRectangle *r) {
+    Window rw, child;
+    int x, y;
+    unsigned ww, wh, b, depth;
+    long e[4], states[32], there = -1, here = -1;
+    XWindowAttributes a;
+    if (!XGetGeometry(dpy, w, &rw, &x, &y, &ww, &wh, &b, &depth) || !XGetWindowAttributes(dpy, w, &a) ||
+        a.map_state != IsViewable || !XTranslateCoordinates(dpy, w, root, 0, 0, &x, &y, &child)) return FALSE;
+    int n = numbers(w, A_STATE, states, 32);
+    for (int i = 0; i < n; i++) if ((Atom)states[i] == A_HIDDEN || (Atom)states[i] == A_FULLSCREEN) return FALSE;
+    if (numbers(w, A_WM_DESKTOP, &there, 1) && numbers(root, A_DESKTOP, &here, 1) &&
+        (there & 0xFFFFFFFF) != 0xFFFFFFFF && there != here) return FALSE;
+    if (numbers(w, A_SHADOW, e, 4) == 4) { /* left right top bottom, drawn by the app */
+        x += e[0]; y += e[2]; ww -= e[0] + e[1]; wh -= e[2] + e[3];
+    } else if (numbers(w, A_FRAME, e, 4) == 4) { /* added by the window manager */
+        x -= e[0]; y -= e[2]; ww += e[0] + e[1]; wh += e[2] + e[3];
+    }
+    *r = (XRectangle){x, y, ww, wh};
+    return TRUE;
+}
+
+static void perch_clear(void) {
+    Window a = perch_win, b = perch_top;
+    perch_win = perch_top = None;
+    cancel(&perch_id);
+    watch(a);
+    if (b != a) watch(b);
+}
+
+/* The window went away: down we go, then back to where the pill lives. */
+static void perch_fall(void) {
+    perch_clear();
+    home_cx = rest_x; home_cy = rest_y;
+    if (flying || homing || home_id) return; /* out and about, and now with another home */
+    if (!fun || hidden || expanded || alert_on) {
+        pill_cx = rest_x; pill_y = rest_y;
+        place(TRUE);
+        update_input_shape();
+        redraw();
+        return;
+    }
+    fly(0, 0);
+    huff = falling = TRUE;
+    mood_set(M_FAINT, 2600);
+}
+
+static gboolean perch_follow(gpointer u) {
+    (void)u;
+    perch_id = 0;
+    XRectangle r;
+    int mx, my, mw, mh;
+    if (!perch_win) return G_SOURCE_REMOVE;
+    gboolean seen_it = window_frame(perch_win, &r);
+    if (seen_it) monitor_at(r.x + r.width / 2, r.y, &mx, &my, &mw, &mh);
+    if (!seen_it || r.y - px(PILL_H) < my || r.y > my + mh - 20 || r.width < 60) { perch_fall(); return G_SOURCE_REMOVE; }
+    if (flying || homing || home_id || dragging) { home_cx = r.x + perch_dx; home_cy = r.y - px(PILL_H) + 2; return G_SOURCE_REMOVE; }
+    perch_dx = CLAMP(perch_dx, 20, MAX(20, r.width - 20));
+    int was = anchor_bottom, off = pill_cx - win_x;
+    pill_cx = r.x + perch_dx;
+    pill_y = r.y - px(PILL_H) + 2;
+    place(!expanded);
+    if (was != anchor_bottom || off != pill_cx - win_x) { update_input_shape(); redraw(); } /* else it only moves */
+    return G_SOURCE_REMOVE;
+}
+static void perch_soon(void) { /* a window being dragged sends far more of these than we need */
+    if (!perch_id) perch_id = g_timeout_add(16, perch_follow, NULL);
+}
+
+/* Let go just above the top edge of a window that nothing covers? */
+static void perch_try(void) {
+    if (!fun || hidden) return;
+    long list[256];
+    int n = numbers(root, A_CLIENTS, list, 256), foot = pill_y + px(PILL_H);
+    for (int i = n - 1; i >= 0; i--) { /* from the top of the pile */
+        XRectangle r;
+        int mx, my, mw, mh;
+        if (!window_frame(list[i], &r) || pill_cx < r.x || pill_cx >= r.x + r.width) continue;
+        monitor_at(pill_cx, r.y, &mx, &my, &mw, &mh);
+        if (abs(foot - r.y) <= PERCH_REACH && r.y - px(PILL_H) >= my) {
+            Window w = list[i], top = w, rw, parent, *kids;
+            unsigned count;
+            while (XQueryTree(dpy, top, &rw, &parent, &kids, &count)) {
+                if (kids) XFree(kids);
+                if (!parent || parent == root) break;
+                top = parent;
+            }
+            perch_win = w;
+            perch_top = top;
+            perch_dx = pill_cx - r.x;
+            watch(w);
+            if (top != w) watch(top);
+            wobble(12);
+            return;
+        }
+        if (foot >= r.y && foot < r.y + r.height) return; /* this one is in the way */
+    }
+}
+
 static void check_fullscreen(void) {
     Atom type; int fmt; unsigned long n, left; unsigned char *d = NULL;
     Window w = None;
@@ -4221,9 +4976,10 @@ static void check_fullscreen(void) {
                            &left, &d) == Success && d && n && fmt == 32) w = *(Window *)d;
     if (d) XFree(d);
     if (w != active_win) {
-        if (active_win) XSelectInput(dpy, active_win, NoEventMask);
-        if (w && w != root && w != win) XSelectInput(dpy, w, PropertyChangeMask);
+        Window old = active_win;
         active_win = w;
+        watch(old);
+        watch(w);
     }
     gboolean full = FALSE;
     d = NULL;
@@ -4240,12 +4996,14 @@ static void check_fullscreen(void) {
         cancel(&alert_id);
         cancel(&gaze_id);
         fx_stop();
+        cancel(&lyric_id);
         XUnmapWindow(dpy, win);
         if (expanded || hover_id) { inside = FALSE; cancel(&hover_id); do_collapse(NULL); }
     } else {
         XMapRaised(dpy, win);
         retarget();
         gaze_start();
+        lyric_sync();
         alert_timer();
         alert_next();
     }
@@ -4321,7 +5079,6 @@ static void on_event(XEvent *e) {
     case MotionNotify:
         mouse_x = e->xmotion.x; mouse_y = e->xmotion.y;
         if (sliding >= 0) { slide_to(mouse_x); break; }
-        if (off_sure && hit_test(mouse_x, mouse_y).kind != HIT_OFF) off_sure = FALSE;
         if (out_held) { out_motion(e->xmotion.x_root, e->xmotion.y_root, e->xmotion.time); break; }
         if (stop_pid && hit_test(mouse_x, mouse_y).kind != HIT_STOP) stop_pid = 0;
         if (pressed) {
@@ -4334,6 +5091,7 @@ static void on_event(XEvent *e) {
                     break;
                 }
                 dragging = TRUE;
+                perch_clear();
                 trail_n = 0;
                 if (fun && expanded) { /* shrink to the pill, held under the pointer */
                     press_cx = press_rx;
@@ -4356,6 +5114,8 @@ static void on_event(XEvent *e) {
             }
         }
         else tickle(mouse_x, mouse_y);
+        if (buddy && !pressed && !expanded && !alert_on && !hover_id && !over_friend(mouse_x, mouse_y))
+            hover(TRUE);       /* came over from the friend */
         if (expanded || dragging) redraw();
         break;
     case ButtonPress:
@@ -4371,7 +5131,7 @@ static void on_event(XEvent *e) {
                 break;
             }
             caught = flying || homing || home_id;
-            if (caught) { flying = homing = huff = FALSE; cancel(&home_id); }
+            if (caught) { flying = homing = huff = falling = FALSE; cancel(&home_id); }
             press_item = h.kind == HIT_SHELF && !editing ? shelf->pdata[h.row] : NULL;
             press_rx = e->xbutton.x_root; press_ry = e->xbutton.y_root;
             press_cx = pill_cx; press_py = pill_y;
@@ -4409,6 +5169,7 @@ static void on_event(XEvent *e) {
                 fly(vx, vy);
                 break;
             }
+            perch_try();
             landed();
         } else if (caught) {
             landed();
@@ -4416,6 +5177,11 @@ static void on_event(XEvent *e) {
             on_click(hit_test(e->xbutton.x, e->xbutton.y), e->xbutton.time);
         }
         pointer_check(); /* it may have ended up outside while the button was down */
+        break;
+    case ConfigureNotify:
+    case UnmapNotify:
+    case DestroyNotify:
+        if (perch_win && (e->xany.window == perch_win || e->xany.window == perch_top)) perch_soon();
         break;
     case MappingNotify: XRefreshKeyboardMapping(&e->xmapping); break; /* layout changed */
     case KeyPress:
@@ -4425,11 +5191,12 @@ static void on_event(XEvent *e) {
     case SelectionRequest: serve_selection(&e->xselectionrequest); break;
     case SelectionNotify: receive_selection(&e->xselection); break;
     case SelectionClear:
-        if (e->xselectionclear.selection == A_CLIPBOARD) g_clear_pointer(&owned_text, g_free);
+        if (e->xselectionclear.selection == A_CLIPBOARD) { g_clear_pointer(&owned_text, g_free); queue_end(); }
         break;
     case ClientMessage: drag_message(&e->xclient); break;
     case PropertyNotify:
         if (e->xproperty.atom == A_ACTIVE || e->xproperty.atom == A_STATE) check_fullscreen();
+        if (perch_win && (e->xproperty.atom == A_STATE || e->xproperty.atom == A_DESKTOP)) perch_soon();
         if (e->xproperty.atom == A_ACTIVE || e->xproperty.atom == A_WMNAME ||
             e->xproperty.atom == XA_WM_NAME) guard_check();
         break;
@@ -4483,7 +5250,10 @@ static void x_init(void) {
     A_PLAIN = ATOM("text/plain"); A_DROPPED = ATOM("HOVERPILL_DROP");
     A_PWHINT = ATOM("x-kde-passwordManagerHint"); A_ACTIVE = ATOM("_NET_ACTIVE_WINDOW");
     A_STATE = ATOM("_NET_WM_STATE"); A_FULLSCREEN = ATOM("_NET_WM_STATE_FULLSCREEN");
-    A_WORKAREA = ATOM("_NET_WORKAREA");
+    A_WORKAREA = ATOM("_NET_WORKAREA"); A_HIDDEN = ATOM("_NET_WM_STATE_HIDDEN");
+    A_DESKTOP = ATOM("_NET_CURRENT_DESKTOP"); A_WM_DESKTOP = ATOM("_NET_WM_DESKTOP");
+    A_CLIENTS = ATOM("_NET_CLIENT_LIST_STACKING"); A_FRAME = ATOM("_NET_FRAME_EXTENTS");
+    A_SHADOW = ATOM("_GTK_FRAME_EXTENTS");
 
     Atom lock = ATOM("_HOVERPILL_RUNNING");
     if (XGetSelectionOwner(dpy, lock)) { g_printerr("hoverpill is already running\n"); exit(0); }
@@ -4548,6 +5318,7 @@ int main(int argc, char **argv) {
     colours_apply();
     tab_fix();
     if (g_getenv("HOVERPILL_TEST_DATE")) test_date = atoi(g_getenv("HOVERPILL_TEST_DATE"));
+    if (g_getenv("HOVERPILL_TEST_HOUR")) test_hour = atoi(g_getenv("HOVERPILL_TEST_HOUR"));
     if (g_getenv("HOVERPILL_TEST_MOOD")) test_mood = atoi(g_getenv("HOVERPILL_TEST_MOOD"));
     if (g_getenv("HOVERPILL_TEST_NAP")) nap = atoi(g_getenv("HOVERPILL_TEST_NAP"));
     active_at = moved_at = g_get_monotonic_time();
@@ -4557,6 +5328,7 @@ int main(int argc, char **argv) {
     ports = g_ptr_array_new_with_free_func(port_free);
     shelf = g_ptr_array_new_with_free_func(item_free);
     pins_load();
+    shelf_load();
     x_init();
     load_position();
     place(TRUE);

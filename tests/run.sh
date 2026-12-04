@@ -71,7 +71,7 @@ POS=$XDG_CONFIG_HOME/hoverpill/position; SET=$XDG_CONFIG_HOME/hoverpill/settings
 where() { xwininfo -name hoverpill | awk '/Absolute upper-left X/{x=$4} /Absolute upper-left Y/{y=$4} END{print x, y}'; }
 pos() { cat "$POS"; }
 frame() { import -window root rgb:- | md5sum; } # near an edge the pill moves inside a still window
-start_at() { echo "$1 $2" > "$POS"; HOVERPILL_TEST_NAP=${3:-60} ./hoverpill 2>> "$OUT/stderr.log" & PILL=$!; sleep 1.2; }
+start_at() { echo "$1 $2" > "$POS"; [ -n "$KEEP" ] || rm -f "$XDG_CONFIG_HOME/hoverpill/shelf"; HOVERPILL_TEST_NAP=${3:-60} ./hoverpill 2>> "$OUT/stderr.log" & PILL=$!; sleep 1.2; }
 stop() { kill $PILL; wait $PILL 2>/dev/null; sleep 0.2; }
 row() { click 400 $((168 + $1 * 28)); }
 got() { grep -c "^GOT" "$OUT/drag.log"; }
@@ -81,8 +81,8 @@ drag() { # from x y, to x y; stays held when a fifth argument is given
     sleep 0.4; [ -n "$5" ] || { xdotool mouseup 1; sleep 0.6; }
 }
 
-# tests/run.sh runs everything; PART=1 or PART=2 runs half. The halves share nothing but the setup.
-if [ "$PART" = 2 ]; then . tests/part2.sh; echo "screenshots: $OUT"; exit $((fails > 0)); fi
+# tests/run.sh runs everything; PART=1, 2 or 3 runs a part. They share nothing but the setup.
+if [ "${PART:-1}" != 1 ]; then . tests/part$PART.sh; echo "screenshots: $OUT"; exit $((fails > 0)); fi
 
 # panel is x 280..620, y 8.., rows start at y 154, 28px each
 sleep 1; shot 1-song-change
@@ -345,6 +345,6 @@ at $((cx + 152)) $((py + 32 - 184 + 14)); sleep 0.3; shot 25-power
 click $((cx + 152)) $((py + 32 - 184 + 14))
 ok "power button turns it off"        '! up && [ -e "$OFF" ]'
 ok "nothing on stderr"                '[ ! -s "$OUT/stderr.log" ]'
-[ "$PART" = 1 ] || { stop; . tests/part2.sh; }
+[ "$PART" = 1 ] || { stop; . tests/part2.sh; . tests/part3.sh; }
 echo "screenshots: $OUT"
 exit $((fails > 0))
